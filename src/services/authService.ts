@@ -1,4 +1,5 @@
 import { User } from '../types';
+import { ElectronAuthResult } from '../electron';
 import {
   BASE_SCOPES,
   CALENDAR_EVENTS_SCOPE,
@@ -7,6 +8,7 @@ import {
   getAccessToken,
   getGrantedScopes,
   hasGrantedScope,
+  isFirebaseEnabled,
   setAccessToken,
   setGrantedScopes,
   signInWithGoogleCredential,
@@ -20,6 +22,7 @@ export interface DualAuthResult {
   user: User;
   accessToken: string | null;
   grantedScopes: string[];
+  firebaseSynced: boolean;
 }
 
 export interface DualAuthError {
@@ -32,9 +35,65 @@ export function isElectronAuthAvailable(): boolean {
   return Boolean(window.electronAPI?.isElectron && window.electronAPI?.auth);
 }
 
+function mapElectronResultToUser(res: ElectronAuthResult): User {
+  if (res.user && (res.user.email || res.user.id)) {
+    return {
+      id: res.user.id || res.user.email || 'google_user',
+      name:
+        res.user.name ||
+        (res.user.email ? res.user.email.split('@')[0] : 'Người dùng Google'),
+      email: res.user.email || '',
+      picture: res.user.picture || '',
+      accessToken: res.accessToken || res.user.accessToken || undefined,
+    };
+  }
+  const acc = res.account;
+  const email = acc?.email || '';
+  return {
+    id: acc?.id || email || 'google_user',
+    name: acc?.name || (email ? email.split('@')[0] : 'Người dùng Google'),
+    email,
+    picture: acc?.picture || '',
+    accessToken: res.accessToken || undefined,
+  };
+}
+
+/**
+ * Bridges tokens to Firebase Auth independently (non-blocking).
+ * If Firebase is disabled or rejects the Desktop OAuth Client credential
+ * (e.g., auth/invalid-credential), NEVER log out or throw — keep the verified Google session.
+ */
+async function tryBridgeFirebase(
+  baseUser: User,
+  idToken?: string,
+  accessToken?: string,
+  grantedScopes?: string[]
+): Promise<{ user: User; firebaseSynced: boolean }> {
+  if (!isFirebaseEnabled || (!idToken && !accessToken)) {
+    return { user: baseUser, firebaseSynced: false };
+  }
+  try {
+    const bridged = await signInWithGoogleCredential(idToken, accessToken, grantedScopes);
+    return {
+      user: {
+        ...bridged.user,
+        name: bridged.user.name || baseUser.name,
+        email: bridged.user.email || baseUser.email,
+        picture: bridged.user.picture || baseUser.picture,
+        accessToken: accessToken || bridged.user.accessToken,
+      },
+      firebaseSynced: true,
+    };
+  } catch {
+    // Keep desktop Google session intact — app falls back cleanly to Drive + localStorage
+    return { user: baseUser, firebaseSynced: false };
+  }
+}
+
 /**
  * Step 1: Basic Sign-In (openid email profile ONLY).
- * - Electron (.exe): RFC 8252 System Browser + Loopback (127.0.0.1:0) + PKCE S256 -> Firebase signInWithCredential
+ * - Electron (.exe): RFC 8252 System Browser + Loopback (127.0.0.1:0) + PKCE S256
+ *   -> Immediately signs user in with Google profile, then syncs Firebase non-blockingly.
  * - Web: Firebase Auth signInWithPopup (GoogleAuthProvider)
  */
 export async function signInWithGoogleDualMode(): Promise<DualAuthResult> {
@@ -44,7 +103,7 @@ export async function signInWithGoogleDualMode(): Promise<DualAuthResult> {
       prompt: 'select_account',
     });
 
-    if (!res.ok) {
+    if (!res.ok && !res.success) {
       const err: DualAuthError = {
         cancelled: Boolean(res.cancelled),
         code: res.code,
@@ -53,16 +112,29 @@ export async function signInWithGoogleDualMode(): Promise<DualAuthResult> {
       throw err;
     }
 
-    const bridged = await signInWithGoogleCredential(
+    const grantedScopes = res.grantedScopes?.length ? res.grantedScopes : BASE_SCOPES;
+    if (res.accessToken) setAccessToken(res.accessToken);
+    setGrantedScopes(grantedScopes);
+
+    const desktopUser = mapElectronResultToUser(res);
+    const { user, firebaseSynced } = await tryBridgeFirebase(
+      desktopUser,
       res.idToken,
       res.accessToken,
-      res.grantedScopes
+      grantedScopes
     );
-    return bridged;
+
+    return {
+      user,
+      accessToken: res.accessToken || null,
+      grantedScopes: getGrantedScopes().length ? getGrantedScopes() : grantedScopes,
+      firebaseSynced,
+    };
   }
 
   // Standard Web flow (basic scopes only)
-  return await signInWithGoogleScopes(BASE_SCOPES, 'select_account');
+  const webRes = await signInWithGoogleScopes(BASE_SCOPES, 'select_account');
+  return { ...webRes, firebaseSynced: true };
 }
 
 /**
@@ -75,7 +147,7 @@ export async function requestAdditionalGoogleScopes(
 
   if (isElectronAuthAvailable() && window.electronAPI) {
     const res = await window.electronAPI.auth.requestAdditionalScopes(safeScopes);
-    if (!res.ok) {
+    if (!res.ok && !res.success) {
       const err: DualAuthError = {
         cancelled: Boolean(res.cancelled),
         code: res.code,
@@ -84,28 +156,35 @@ export async function requestAdditionalGoogleScopes(
       throw err;
     }
 
+    const grantedScopes = res.grantedScopes?.length
+      ? Array.from(new Set([...getGrantedScopes(), ...res.grantedScopes]))
+      : getGrantedScopes();
     if (res.accessToken) setAccessToken(res.accessToken);
-    if (res.grantedScopes?.length) setGrantedScopes(res.grantedScopes);
+    if (grantedScopes.length) setGrantedScopes(grantedScopes);
 
-    // Refresh Firebase session if idToken was returned
-    if (res.idToken || res.accessToken) {
-      return await signInWithGoogleCredential(res.idToken, res.accessToken, res.grantedScopes);
-    }
+    const desktopUser = mapElectronResultToUser(res);
+    const { user, firebaseSynced } = await tryBridgeFirebase(
+      desktopUser,
+      res.idToken,
+      res.accessToken,
+      grantedScopes
+    );
 
-    throw {
-      code: 'MISSING_TOKEN',
-      message: 'Không nhận được mã xác thực sau khi cấp quyền.',
-    } satisfies DualAuthError;
+    return {
+      user,
+      accessToken: res.accessToken || getAccessToken(),
+      grantedScopes,
+      firebaseSynced,
+    };
   }
 
   // Standard Web incremental authorization
-  return await signInWithGoogleScopes(safeScopes, 'consent');
+  const webRes = await signInWithGoogleScopes(safeScopes, 'consent');
+  return { ...webRes, firebaseSynced: true };
 }
 
 /**
  * Returns a valid access token for the required scope.
- * - If interactive=false: refreshes silently via OS-encrypted refresh_token on Electron (zero browser pop-ups).
- * - If interactive=true: opens Incremental Authorization when the required scope has not been granted yet.
  */
 export async function getValidGoogleAccessToken(
   requiredScope: string = DRIVE_FILE_SCOPE,
@@ -162,61 +241,76 @@ export async function getValidGoogleAccessToken(
 }
 
 /**
- * Restores Electron OAuth granted scopes & silent Drive/Calendar readiness on boot without opening a browser.
+ * Restores Electron encrypted OAuth session (profile + access token + scopes) on app boot
+ * without opening a browser window.
  */
 export async function restoreDesktopAuthSilently(): Promise<{
   isSignedIn: boolean;
+  user: User | null;
+  accessToken: string | null;
   grantedScopes: string[];
   hasDriveAccess: boolean;
   hasCalendarAccess: boolean;
+  firebaseSynced: boolean;
   secureStorageAvailable: boolean;
 }> {
   if (!isElectronAuthAvailable() || !window.electronAPI) {
     const scopes = getGrantedScopes();
     return {
       isSignedIn: false,
+      user: null,
+      accessToken: getAccessToken(),
       grantedScopes: scopes,
       hasDriveAccess: Boolean(getAccessToken() && scopes.includes(DRIVE_FILE_SCOPE)),
       hasCalendarAccess: Boolean(getAccessToken() && scopes.includes(CALENDAR_EVENTS_SCOPE)),
+      firebaseSynced: isFirebaseEnabled,
       secureStorageAvailable: false,
     };
   }
 
   const status = await window.electronAPI.auth.getAuthStatus();
-  if (status.grantedScopes?.length) {
-    setGrantedScopes(status.grantedScopes);
+  const restored = await window.electronAPI.auth.restoreSession();
+
+  if (!restored.ok && !restored.success) {
+    return {
+      isSignedIn: false,
+      user: null,
+      accessToken: null,
+      grantedScopes: [],
+      hasDriveAccess: false,
+      hasCalendarAccess: false,
+      firebaseSynced: false,
+      secureStorageAvailable: status.secureStorageAvailable,
+    };
   }
 
-  let hasDriveAccess = false;
-  let hasCalendarAccess = false;
+  const grantedScopes = restored.grantedScopes?.length ? restored.grantedScopes : BASE_SCOPES;
+  if (restored.accessToken) setAccessToken(restored.accessToken);
+  setGrantedScopes(grantedScopes);
 
-  if (status.hasRefreshToken && status.grantedScopes.includes(DRIVE_FILE_SCOPE)) {
-    const refreshed = await window.electronAPI.auth.getValidAccessToken(DRIVE_FILE_SCOPE);
-    if (refreshed.ok && refreshed.accessToken) {
-      setAccessToken(refreshed.accessToken);
-      hasDriveAccess = true;
-      hasCalendarAccess = refreshed.grantedScopes.includes(CALENDAR_EVENTS_SCOPE);
-      if (refreshed.idToken) {
-        try {
-          await signInWithGoogleCredential(refreshed.idToken, refreshed.accessToken, refreshed.grantedScopes);
-        } catch {
-          // Keep existing Firebase session if already signed in
-        }
-      }
-    }
-  } else if (status.hasRefreshToken && status.grantedScopes.includes(CALENDAR_EVENTS_SCOPE)) {
-    const refreshed = await window.electronAPI.auth.getValidAccessToken(CALENDAR_EVENTS_SCOPE);
-    if (refreshed.ok && refreshed.accessToken) {
-      setAccessToken(refreshed.accessToken);
-      hasCalendarAccess = true;
-    }
-  }
+  const desktopUser = mapElectronResultToUser(restored);
+  const { user, firebaseSynced } = await tryBridgeFirebase(
+    desktopUser,
+    restored.idToken,
+    restored.accessToken,
+    grantedScopes
+  );
+
+  const hasDriveAccess = Boolean(
+    restored.accessToken && grantedScopes.includes(DRIVE_FILE_SCOPE)
+  );
+  const hasCalendarAccess = Boolean(
+    restored.accessToken && grantedScopes.includes(CALENDAR_EVENTS_SCOPE)
+  );
 
   return {
-    isSignedIn: status.isSignedIn,
-    grantedScopes: status.grantedScopes || [],
+    isSignedIn: true,
+    user,
+    accessToken: restored.accessToken || null,
+    grantedScopes,
     hasDriveAccess,
     hasCalendarAccess,
+    firebaseSynced,
     secureStorageAvailable: status.secureStorageAvailable,
   };
 }
@@ -226,11 +320,15 @@ export async function signOutGoogleDualMode(): Promise<void> {
     try {
       await window.electronAPI.auth.signOut();
     } catch {
-      // Always finish Firebase sign out
+      // Always finish local cleanup
     }
   }
   clearSessionMemory();
-  await signOutUser();
+  try {
+    await signOutUser();
+  } catch {
+    // Ignore Firebase signOut failure if desktop session was standalone
+  }
 }
 
 export async function reopenPendingDesktopAuth(): Promise<boolean> {

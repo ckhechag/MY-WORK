@@ -31,7 +31,7 @@ interface WindowState {
   shortcutEnabled?: boolean;
 }
 
-const DEFAULT_WIDTH = 1180;
+const DEFAULT_WIDTH = 1120;
 const DEFAULT_HEIGHT = 760;
 const MIN_WIDTH = 420;
 const MIN_HEIGHT = 560;
@@ -47,12 +47,26 @@ function getStateFilePath(): string {
   return path.join(app.getPath('userData'), 'window-state.json');
 }
 
+function getClampedDefaultSize(): { width: number; height: number } {
+  try {
+    const wa = screen.getPrimaryDisplay().workAreaSize;
+    return {
+      width: Math.max(MIN_WIDTH, Math.min(DEFAULT_WIDTH, wa.width - 24)),
+      height: Math.max(MIN_HEIGHT, Math.min(DEFAULT_HEIGHT, wa.height - 24)),
+    };
+  } catch {
+    return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT };
+  }
+}
+
 function loadWindowState(): WindowState {
+  const defaults = getClampedDefaultSize();
   try {
     const raw = fs.readFileSync(getStateFilePath(), 'utf-8');
     const parsed = JSON.parse(raw) as Partial<WindowState>;
-    const width = Math.max(MIN_WIDTH, Number(parsed.width) || DEFAULT_WIDTH);
-    const height = Math.max(MIN_HEIGHT, Number(parsed.height) || DEFAULT_HEIGHT);
+    const wa = screen.getPrimaryDisplay().workAreaSize;
+    const width = Math.max(MIN_WIDTH, Math.min(Number(parsed.width) || defaults.width, wa.width));
+    const height = Math.max(MIN_HEIGHT, Math.min(Number(parsed.height) || defaults.height, wa.height));
     const state: WindowState = {
       width,
       height,
@@ -79,8 +93,8 @@ function loadWindowState(): WindowState {
     return state;
   } catch {
     return {
-      width: DEFAULT_WIDTH,
-      height: DEFAULT_HEIGHT,
+      width: defaults.width,
+      height: defaults.height,
       isMaximized: false,
       alwaysOnTop: false,
       shortcutEnabled: true,
@@ -108,16 +122,54 @@ function saveWindowState(): void {
   }
 }
 
-function getIconPath(): string {
-  const candidates = [
-    path.join(app.getAppPath(), 'build', process.platform === 'win32' ? 'icon.ico' : 'icon.png'),
-    path.join(process.resourcesPath || '', 'build', process.platform === 'win32' ? 'icon.ico' : 'icon.png'),
-    path.join(__dirname, '..', 'build', process.platform === 'win32' ? 'icon.ico' : 'icon.png'),
-  ];
+function resolveAssetPath(relativePath: string): string {
+  const candidates = app.isPackaged
+    ? [
+        path.join(app.getAppPath(), relativePath),
+        path.join(process.resourcesPath || '', relativePath),
+        path.join(__dirname, '..', relativePath),
+      ]
+    : [
+        path.join(process.cwd(), relativePath),
+        path.join(app.getAppPath(), relativePath),
+        path.join(__dirname, '..', relativePath),
+      ];
   for (const p of candidates) {
     if (p && fs.existsSync(p)) return p;
   }
   return '';
+}
+
+function getWindowIconPath(): string {
+  const preferred =
+    process.platform === 'win32'
+      ? ['build/icon.ico', 'build/icon.png']
+      : ['build/icon.png', 'build/icon.ico'];
+  for (const rel of preferred) {
+    const resolved = resolveAssetPath(rel);
+    if (resolved) return resolved;
+  }
+  return '';
+}
+
+function getTrayIconImage(): Electron.NativeImage {
+  // On Windows, nativeImage loaded from tray-icon.png resized to 16x16 stays sharp,
+  // while keeping icon.ico / icon.png fallbacks for high-DPI and non-Windows systems.
+  const trayPngPath = resolveAssetPath('build/tray-icon.png');
+  if (trayPngPath) {
+    const img = nativeImage.createFromPath(trayPngPath);
+    if (!img.isEmpty()) {
+      return process.platform === 'win32' ? img.resize({ width: 16, height: 16, quality: 'best' }) : img;
+    }
+  }
+  const fallbackPath = getWindowIconPath();
+  if (fallbackPath) {
+    const img = nativeImage.createFromPath(fallbackPath);
+    if (!img.isEmpty()) {
+      return process.platform === 'win32' ? img.resize({ width: 16, height: 16, quality: 'best' }) : img;
+    }
+  }
+  return nativeImage.createEmpty();
 }
 
 function showAndFocusWindow(): void {
@@ -207,8 +259,7 @@ function updateTrayMenu(): void {
 
 function createTray(): void {
   if (tray) return;
-  const iconPath = getIconPath();
-  const icon = iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
+  const icon = getTrayIconImage();
   tray = new Tray(icon);
   tray.setToolTip('MY WORK — Hành chính & Lịch Vạn Niên (Ctrl+Shift+M)');
   tray.on('click', () => toggleWindowPopup());
@@ -225,7 +276,7 @@ function createMainWindow(): void {
   isAlwaysOnTop = Boolean(saved.alwaysOnTop);
   isShortcutEnabled = saved.shortcutEnabled !== false;
 
-  const iconPath = getIconPath();
+  const iconPath = getWindowIconPath();
   const isWindows = process.platform === 'win32';
 
   mainWindow = new BrowserWindow({

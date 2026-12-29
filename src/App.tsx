@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   Calendar,
@@ -7,7 +7,6 @@ import {
   FileText,
   LogOut,
   HardDrive,
-  Menu,
   X,
   CheckCircle2,
   AlertCircle,
@@ -72,12 +71,13 @@ interface ToastItem {
 const NAV_ITEMS: Array<{
   id: AppModule;
   label: string;
+  shortLabel: string;
   icon: React.ComponentType<{ className?: string }>;
 }> = [
-  { id: 'calendar_vn', label: 'Lịch Việt', icon: Calendar },
-  { id: 'calendar_khmer', label: 'Lịch Khmer', icon: Moon },
-  { id: 'tasks', label: 'Quản lý công việc', icon: CheckSquare },
-  { id: 'documents', label: 'Quản lý văn bản', icon: FileText },
+  { id: 'calendar_vn', label: 'Lịch Việt', shortLabel: 'Lịch Việt', icon: Calendar },
+  { id: 'calendar_khmer', label: 'Lịch Khmer', shortLabel: 'Lịch Khmer', icon: Moon },
+  { id: 'tasks', label: 'Quản lý công việc', shortLabel: 'Công việc', icon: CheckSquare },
+  { id: 'documents', label: 'Quản lý văn bản', shortLabel: 'Văn bản', icon: FileText },
 ];
 
 const GoogleLogoSvg = () => (
@@ -103,16 +103,17 @@ const GoogleLogoSvg = () => (
 
 function MyWorkApp() {
   const [activeModule, setActiveModule] = useState<AppModule>('calendar_vn');
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [user, setUser] = useState<User>(GUEST_USER);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [hasDriveToken, setHasDriveToken] = useState(false);
   const [grantedScopes, setGrantedScopes] = useState<string[]>([]);
+  const [firebaseSynced, setFirebaseSynced] = useState(true);
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [showAuthWaiting, setShowAuthWaiting] = useState(false);
   const [showPrivacyModal, setShowPrivacyModal] = useState(false);
   const [showOAuthSettings, setShowOAuthSettings] = useState(false);
+  const desktopSessionActiveRef = useRef(false);
 
   const isElectron = Boolean(window.electronAPI?.isElectron);
   const isWindowsElectron = isElectron && window.electronAPI?.platform === 'win32';
@@ -197,10 +198,15 @@ function MyWorkApp() {
       if (fbUser) {
         setUser(fbUser);
         setIsAuthenticated(true);
+        setFirebaseSynced(true);
         const scopes = getGrantedScopes();
         setGrantedScopes(scopes);
         setHasDriveToken(tokenActive && scopes.includes(DRIVE_FILE_SCOPE));
       } else {
+        // NEVER wipe an active standalone Electron Google session when Firebase reports null
+        if (desktopSessionActiveRef.current) {
+          return;
+        }
         setUser(GUEST_USER);
         setIsAuthenticated(false);
         setHasDriveToken(false);
@@ -211,11 +217,13 @@ function MyWorkApp() {
     if (window.electronAPI?.auth) {
       void restoreDesktopAuthSilently()
         .then((restored) => {
-          if (restored.grantedScopes.length > 0) {
+          if (restored.isSignedIn && restored.user) {
+            desktopSessionActiveRef.current = true;
+            setUser(restored.user);
+            setIsAuthenticated(true);
+            setFirebaseSynced(restored.firebaseSynced);
             setGrantedScopes(restored.grantedScopes);
-          }
-          if (restored.hasDriveAccess) {
-            setHasDriveToken(true);
+            setHasDriveToken(restored.hasDriveAccess);
           }
         })
         .catch(() => {});
@@ -312,12 +320,21 @@ function MyWorkApp() {
     if (isElectron) setShowAuthWaiting(true);
     try {
       const result = await signInWithGoogleDualMode();
+      if (isElectron) {
+        desktopSessionActiveRef.current = true;
+      }
       setUser(result.user);
       setIsAuthenticated(true);
+      setFirebaseSynced(result.firebaseSynced);
       setGrantedScopes(result.grantedScopes);
       setHasDriveToken(Boolean(result.accessToken && result.grantedScopes.includes(DRIVE_FILE_SCOPE)));
       void logUserActivity(result.user, 'Đăng nhập Google', 'auth', result.user.email);
-      notify(`Đã đăng nhập thành công: ${result.user.name}`, 'success');
+      notify(
+        result.firebaseSynced || !isElectron
+          ? `Đã đăng nhập thành công: ${result.user.name}`
+          : `Đã đăng nhập Google: ${result.user.name} (Lưu cục bộ & đồng bộ Drive)`,
+        'success'
+      );
       return result.accessToken;
     } catch (err) {
       handleAuthError(err);
@@ -335,8 +352,12 @@ function MyWorkApp() {
       if (isElectron) setShowAuthWaiting(true);
       try {
         const result = await requestAdditionalGoogleScopes([scope]);
+        if (isElectron) {
+          desktopSessionActiveRef.current = true;
+        }
         setUser(result.user);
         setIsAuthenticated(true);
+        setFirebaseSynced(result.firebaseSynced);
         setGrantedScopes(result.grantedScopes);
         if (result.grantedScopes.includes(DRIVE_FILE_SCOPE) && result.accessToken) {
           setHasDriveToken(true);
@@ -412,9 +433,11 @@ function MyWorkApp() {
   const handleSignOut = async () => {
     try {
       void logUserActivity(user, 'Đăng xuất & thu hồi token', 'auth');
+      desktopSessionActiveRef.current = false;
       await signOutGoogleDualMode();
       setUser(GUEST_USER);
       setIsAuthenticated(false);
+      setFirebaseSynced(true);
       setHasDriveToken(false);
       setGrantedScopes([]);
       setShowPrivacyModal(false);
@@ -488,7 +511,6 @@ function MyWorkApp() {
 
   const navigateTo = (mod: AppModule) => {
     setActiveModule(mod);
-    setMobileMenuOpen(false);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -561,9 +583,11 @@ function MyWorkApp() {
       {isWindowsElectron && (
         <div className="sticky top-0 z-40 h-10 bg-[#C1272D] text-white flex items-center justify-between px-3 pr-[142px] app-drag-region border-b border-[#A02025]">
           <div className="flex items-center gap-2 min-w-0">
-            <span className="w-5 h-5 rounded bg-white/15 flex items-center justify-center text-[10px] font-extrabold tracking-tight shrink-0">
-              MW
-            </span>
+            <img
+              src="./logo.png"
+              alt="Logo MY WORK"
+              className="w-5 h-5 rounded object-contain bg-white p-[1px] shrink-0 shadow-sm"
+            />
             <span className="text-xs font-bold tracking-wide truncate">MY WORK · Desktop</span>
             <span className="hidden sm:inline text-[10px] text-white/75 font-mono px-1.5 py-0.5 rounded bg-black/15 whitespace-nowrap">
               Ctrl+Shift+M
@@ -613,16 +637,18 @@ function MyWorkApp() {
           onClick={() => navigateTo('calendar_vn')}
           className="app-no-drag flex items-center gap-2.5 whitespace-nowrap shrink-0 text-left group"
         >
-          <span className="w-9 h-9 rounded-xl bg-[#C1272D] text-white flex items-center justify-center font-extrabold text-sm tracking-tight shadow-sm group-hover:bg-[#A02025] transition-colors">
-            MW
-          </span>
+          <img
+            src="./logo.png"
+            alt="Logo MY WORK"
+            className="w-9 h-9 rounded-xl object-contain bg-white p-0.5 shadow-sm border border-slate-200/80 group-hover:scale-[1.03] transition-transform"
+          />
           <span className="text-lg font-extrabold tracking-tight text-slate-900">
             MY WORK
           </span>
         </button>
 
-        {/* Desktop 4 Module Navigation Tabs */}
-        <nav aria-label="Điều hướng 4 phân hệ" className="app-no-drag hidden lg:flex items-center gap-1">
+        {/* Wide Window (>= 960px): 4 Module Navigation Tabs inline in Header */}
+        <nav aria-label="Điều hướng 4 phân hệ" className="app-no-drag hidden min-[960px]:flex items-center gap-1">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeModule === item.id;
@@ -631,14 +657,15 @@ function MyWorkApp() {
                 key={item.id}
                 type="button"
                 onClick={() => navigateTo(item.id)}
-                className={`relative inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                className={`relative inline-flex items-center gap-1.5 xl:gap-2 px-2.5 xl:px-3.5 py-2 rounded-lg text-[13px] xl:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 ${
                   isActive
                     ? 'text-[#C1272D] bg-red-50'
                     : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
                 }`}
               >
                 <Icon className="w-4 h-4 shrink-0" />
-                {item.label}
+                <span className="xl:hidden">{item.shortLabel}</span>
+                <span className="hidden xl:inline">{item.label}</span>
                 {isActive && (
                   <motion.span
                     layoutId="activeNavUnderline"
@@ -705,7 +732,7 @@ function MyWorkApp() {
               <button
                 type="button"
                 onClick={() => setShowPrivacyModal(true)}
-                className={`hidden sm:inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-lg border transition-colors cursor-pointer ${
+                className={`hidden sm:inline-flex items-center gap-1.5 text-xs font-semibold px-2 xl:px-2.5 py-1.5 xl:py-1 rounded-lg border transition-colors cursor-pointer shrink-0 ${
                   hasDriveToken
                     ? 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
                     : 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
@@ -716,8 +743,10 @@ function MyWorkApp() {
                     : 'Nhấn để cấp quyền Google Drive (drive.file)'
                 }
               >
-                <HardDrive className="w-3.5 h-3.5" />
-                <span className="whitespace-nowrap">{hasDriveToken ? 'Drive đã kết nối' : 'Drive chưa cấp quyền'}</span>
+                <HardDrive className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden xl:inline whitespace-nowrap">
+                  {hasDriveToken ? 'Drive đã kết nối' : 'Drive chưa cấp quyền'}
+                </span>
               </button>
 
               <button
@@ -770,52 +799,38 @@ function MyWorkApp() {
             </button>
           )}
 
-          {/* Mobile Menu Toggle */}
-          <button
-            type="button"
-            onClick={() => setMobileMenuOpen((v) => !v)}
-            aria-label="Mở menu điều hướng"
-            className="lg:hidden p-2 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-100"
-          >
-            {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
-          </button>
         </div>
       </header>
 
-      {/* Mobile Dropdown Nav */}
-      <AnimatePresence>
-        {mobileMenuOpen && (
-          <motion.nav
-            initial={{ opacity: 0, y: -8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -8 }}
-            transition={{ duration: 0.15 }}
-            className={`lg:hidden sticky ${
-              isWindowsElectron ? 'top-[104px]' : 'top-16'
-            } z-20 bg-white border-b border-slate-200 px-4 py-3 shadow-sm grid grid-cols-2 gap-2`}
-          >
-            {NAV_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const isActive = activeModule === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => navigateTo(item.id)}
-                  className={`flex items-center gap-2 px-3 py-2.5 rounded-xl text-sm font-semibold transition-colors ${
-                    isActive
-                      ? 'bg-[#C1272D] text-white'
-                      : 'bg-slate-50 text-slate-700 hover:bg-slate-100'
-                  }`}
-                >
-                  <Icon className="w-4 h-4 shrink-0" />
-                  <span className="truncate">{item.label}</span>
-                </button>
-              );
-            })}
-          </motion.nav>
-        )}
-      </AnimatePresence>
+      {/* Compact Always-Visible 4 Module Tab Bar for Pop-up / Narrow Windows (< 960px) */}
+      <nav
+        aria-label="Thanh chuyển 4 phân hệ"
+        className={`app-no-drag min-[960px]:hidden sticky ${
+          isWindowsElectron ? 'top-[104px]' : 'top-16'
+        } z-20 bg-white border-b border-slate-200 px-2 py-1.5 shadow-xs overflow-x-auto`}
+      >
+        <div className="grid grid-cols-4 gap-1 min-w-[340px]">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const isActive = activeModule === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => navigateTo(item.id)}
+                className={`flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 px-2 py-1.5 sm:py-2 rounded-lg text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap ${
+                  isActive
+                    ? 'bg-[#C1272D] text-white shadow-xs'
+                    : 'text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+                <span className="truncate">{item.shortLabel}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
 
       {/* Main Content Container */}
       <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-6">
@@ -1012,6 +1027,7 @@ function MyWorkApp() {
             grantedScopes={grantedScopes}
             isElectron={isElectron}
             isBusy={isSigningIn}
+            firebaseSynced={firebaseSynced}
             onClose={() => setShowPrivacyModal(false)}
             onRequestScope={(scope) => void handleRequestScope(scope)}
             onSignOut={() => void handleSignOut()}

@@ -168,9 +168,20 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               )}
 
               {status.state === 'not-available' && (
-                <div className="flex items-start gap-2.5 p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-medium">
+                <div className="flex items-start gap-2.5 p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-medium leading-relaxed">
                   <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700" />
-                  <span>{status.message || 'Bạn đang sử dụng phiên bản mới nhất.'}</span>
+                  <div className="space-y-1.5">
+                    <p>{status.message || 'Bạn đang sử dụng phiên bản mới nhất.'}</p>
+                    <a
+                      href={releasesUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-semibold text-emerald-800 hover:underline"
+                    >
+                      Mở trang GitHub Releases
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  </div>
                 </div>
               )}
 

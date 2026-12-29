@@ -22,13 +22,23 @@ export interface UpdaterStatusPayload {
 }
 
 export interface ElectronAuthAccount {
+  id?: string;
   email?: string;
   name?: string;
   picture?: string;
 }
 
+export interface ElectronUserProfile {
+  id: string;
+  name: string;
+  email: string;
+  picture: string;
+  accessToken?: string;
+}
+
 export interface ElectronAuthResult {
   ok: boolean;
+  success?: boolean;
   cancelled?: boolean;
   error?: string;
   code?: string;
@@ -37,6 +47,7 @@ export interface ElectronAuthResult {
   expiresAt?: number;
   grantedScopes: string[];
   account?: ElectronAuthAccount;
+  user?: ElectronUserProfile;
 }
 
 export interface ElectronRefreshResult {
@@ -55,6 +66,7 @@ export interface ElectronAuthStatus {
   grantedScopes: string[];
   expiresAt: number | null;
   account?: ElectronAuthAccount;
+  user?: ElectronUserProfile;
   isConfigured: boolean;
   secureStorageAvailable: boolean;
 }
@@ -112,6 +124,7 @@ export interface ElectronAPI {
     reopenPendingAuth: () => Promise<boolean>;
     cancelPendingAuth: () => Promise<void>;
     signOut: () => Promise<void>;
+    restoreSession: () => Promise<ElectronAuthResult>;
     getAuthStatus: () => Promise<ElectronAuthStatus>;
     getOAuthConfigStatus: () => Promise<OAuthConfigStatus>;
     saveOAuthConfig: (payload: {

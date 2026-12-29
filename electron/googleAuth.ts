@@ -6,6 +6,7 @@ import {
   isSecureStorageAvailable,
   loadAuthSession,
   saveAuthSession,
+  StoredUserProfile,
 } from './tokenStore';
 import {
   getOAuthConfigStatus,
@@ -22,20 +23,26 @@ export const CALENDAR_EVENTS_SCOPE = 'https://www.googleapis.com/auth/calendar.e
 const GOOGLE_AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
 const GOOGLE_REVOKE_ENDPOINT = 'https://oauth2.googleapis.com/revoke';
-const GOOGLE_USERINFO_ENDPOINT = 'https://openidconnect.googleapis.com/v1/userinfo';
+const GOOGLE_USERINFO_ENDPOINT = 'https://www.googleapis.com/oauth2/v3/userinfo';
 
 const CALLBACK_PATH = '/oauth/callback';
 const AUTH_TIMEOUT_MS = 180_000; // 180 seconds
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000; // Refresh if < 5 minutes remaining
 
 export interface AuthAccountInfo {
+  id?: string;
   email?: string;
   name?: string;
   picture?: string;
 }
 
+export interface ElectronUserProfile extends StoredUserProfile {
+  accessToken?: string;
+}
+
 export interface ElectronAuthResult {
   ok: boolean;
+  success?: boolean;
   cancelled?: boolean;
   error?: string;
   code?: string;
@@ -44,6 +51,7 @@ export interface ElectronAuthResult {
   expiresAt?: number;
   grantedScopes: string[];
   account?: AuthAccountInfo;
+  user?: ElectronUserProfile;
 }
 
 export interface ElectronAuthStatus {
@@ -52,6 +60,7 @@ export interface ElectronAuthStatus {
   grantedScopes: string[];
   expiresAt: number | null;
   account?: AuthAccountInfo;
+  user?: ElectronUserProfile;
   isConfigured: boolean;
   secureStorageAvailable: boolean;
 }
@@ -180,9 +189,21 @@ function buildCallbackHtml(options: {
 function focusMainWindow(getMainWindow: () => BrowserWindow | null): void {
   const win = getMainWindow();
   if (!win || win.isDestroyed()) return;
+  const wasPinned = win.isAlwaysOnTop();
   if (win.isMinimized()) win.restore();
   win.show();
   win.focus();
+  // Briefly elevate above Chrome on Windows so the user immediately sees MY WORK logged in
+  try {
+    win.setAlwaysOnTop(true, 'floating');
+    setTimeout(() => {
+      if (!win.isDestroyed()) {
+        win.setAlwaysOnTop(wasPinned, 'floating');
+      }
+    }, 300);
+  } catch {
+    // ignore platform focus errors
+  }
 }
 
 function closePendingFlow(): void {
@@ -211,11 +232,13 @@ async function fetchUserInfo(accessToken: string): Promise<AuthAccountInfo | und
     });
     if (!res.ok) return undefined;
     const data = (await res.json()) as {
+      sub?: string;
       email?: string;
       name?: string;
       picture?: string;
     };
     return {
+      id: data.sub,
       email: data.email,
       name: data.name,
       picture: data.picture,
@@ -231,11 +254,13 @@ function decodeIdTokenProfile(idToken?: string): AuthAccountInfo | undefined {
     const parts = idToken.split('.');
     if (parts.length !== 3) return undefined;
     const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf-8')) as {
+      sub?: string;
       email?: string;
       name?: string;
       picture?: string;
     };
     return {
+      id: payload.sub,
       email: payload.email,
       name: payload.name,
       picture: payload.picture,
@@ -243,6 +268,27 @@ function decodeIdTokenProfile(idToken?: string): AuthAccountInfo | undefined {
   } catch {
     return undefined;
   }
+}
+
+function buildUserProfile(
+  info: AuthAccountInfo | undefined,
+  fallback: StoredUserProfile | undefined,
+  accessToken?: string
+): ElectronUserProfile {
+  const email = info?.email || fallback?.email || '';
+  const id = info?.id || fallback?.id || email || 'google_user';
+  const name =
+    info?.name ||
+    fallback?.name ||
+    (email ? email.split('@')[0] : 'Người dùng Google');
+  const picture = info?.picture || fallback?.picture || '';
+  return {
+    id,
+    name,
+    email,
+    picture,
+    accessToken,
+  };
 }
 
 interface TokenEndpointResponse {
@@ -367,26 +413,43 @@ export async function refreshAccessTokenSilently(
     const returnedScopes = data.scope ? data.scope.split(/\s+/) : [];
     const grantedScopes = mergeScopes(existingSession.grantedScopes, returnedScopes);
     const expiresAt = Date.now() + (Number(data.expires_in) || 3600) * 1000;
-    const account = decodeIdTokenProfile(data.id_token) || {
-      email: existingSession.accountEmail,
-      name: existingSession.accountName,
-      picture: existingSession.accountPicture,
+    const userInfo =
+      (await fetchUserInfo(data.access_token)) ||
+      decodeIdTokenProfile(data.id_token) ||
+      existingSession.userProfile || {
+        id: existingSession.accountEmail,
+        email: existingSession.accountEmail,
+        name: existingSession.accountName,
+        picture: existingSession.accountPicture,
+      };
+    const userProfile = buildUserProfile(userInfo, existingSession.userProfile, data.access_token);
+    const account: AuthAccountInfo = {
+      id: userProfile.id,
+      email: userProfile.email,
+      name: userProfile.name,
+      picture: userProfile.picture,
     };
 
     tokenCache = {
       accessToken: data.access_token,
-      idToken: data.id_token,
+      idToken: data.id_token || existingSession.idToken,
       expiresAt,
       grantedScopes,
       account,
     };
 
     saveAuthSession({
+      userProfile: {
+        id: userProfile.id,
+        name: userProfile.name,
+        email: userProfile.email,
+        picture: userProfile.picture,
+      },
       refreshToken: data.refresh_token || existingSession.refreshToken,
+      accessToken: data.access_token,
+      idToken: data.id_token || existingSession.idToken,
+      expiresAt,
       grantedScopes,
-      accountEmail: account.email,
-      accountName: account.name,
-      accountPicture: account.picture,
       updatedAt: Date.now(),
     });
 
@@ -402,7 +465,7 @@ export async function refreshAccessTokenSilently(
     return {
       ok: true,
       accessToken: data.access_token,
-      idToken: data.id_token,
+      idToken: data.id_token || existingSession.idToken,
       expiresAt,
       grantedScopes,
       account,
@@ -548,6 +611,7 @@ export async function startGoogleOAuthLoopback(
         const port = typeof address === 'object' && address ? address.port : 0;
         const redirectUri = `http://127.0.0.1:${port}${CALLBACK_PATH}`;
 
+        // Step 2: Exchange authorization code for tokens (NEVER send success HTML beforehand)
         const tokenData = await exchangeCodeForTokens({
           code: returnedCode,
           clientId,
@@ -557,9 +621,15 @@ export async function startGoogleOAuthLoopback(
         });
 
         if (!tokenData.access_token) {
-          throw new Error(
-            tokenData.error_description || tokenData.error || 'Không nhận được access_token từ Google.'
-          );
+          const reason =
+            tokenData.error_description ||
+            (tokenData.error === 'invalid_client'
+              ? 'Sai GOOGLE_DESKTOP_CLIENT_ID hoặc GOOGLE_DESKTOP_CLIENT_SECRET.'
+              : tokenData.error === 'invalid_grant'
+              ? 'Mã xác thực đã hết hạn hoặc không hợp lệ. Vui lòng thử lại.'
+              : tokenData.error) ||
+            'Không nhận được access_token từ Google.';
+          throw new Error(reason);
         }
 
         const returnedScopes = tokenData.scope ? tokenData.scope.split(/\s+/) : [];
@@ -569,10 +639,30 @@ export async function startGoogleOAuthLoopback(
           BASE_SCOPES
         );
         const expiresAt = Date.now() + (Number(tokenData.expires_in) || 3600) * 1000;
-        const account =
-          decodeIdTokenProfile(tokenData.id_token) || (await fetchUserInfo(tokenData.access_token));
+
+        // Step 3: Fetch Google user profile from oauth2/v3/userinfo (JWT fallback)
+        const fetchedInfo = await fetchUserInfo(tokenData.access_token);
+        const jwtInfo = decodeIdTokenProfile(tokenData.id_token);
+        const mergedInfo: AuthAccountInfo = {
+          id: fetchedInfo?.id || jwtInfo?.id,
+          name: fetchedInfo?.name || jwtInfo?.name,
+          email: fetchedInfo?.email || jwtInfo?.email,
+          picture: fetchedInfo?.picture || jwtInfo?.picture,
+        };
+        const userProfile = buildUserProfile(
+          mergedInfo,
+          existingSession?.userProfile,
+          tokenData.access_token
+        );
+        const account: AuthAccountInfo = {
+          id: userProfile.id,
+          name: userProfile.name,
+          email: userProfile.email,
+          picture: userProfile.picture,
+        };
         const refreshTokenToStore = tokenData.refresh_token || existingSession?.refreshToken || '';
 
+        // Step 4: Save full encrypted session via safeStorage
         tokenCache = {
           accessToken: tokenData.access_token,
           idToken: tokenData.id_token,
@@ -581,17 +671,22 @@ export async function startGoogleOAuthLoopback(
           account,
         };
 
-        if (refreshTokenToStore) {
-          saveAuthSession({
-            refreshToken: refreshTokenToStore,
-            grantedScopes,
-            accountEmail: account?.email,
-            accountName: account?.name,
-            accountPicture: account?.picture,
-            updatedAt: Date.now(),
-          });
-        }
+        saveAuthSession({
+          userProfile: {
+            id: userProfile.id,
+            name: userProfile.name,
+            email: userProfile.email,
+            picture: userProfile.picture,
+          },
+          refreshToken: refreshTokenToStore,
+          accessToken: tokenData.access_token,
+          idToken: tokenData.id_token,
+          expiresAt,
+          grantedScopes,
+          updatedAt: Date.now(),
+        });
 
+        // Step 5: Only NOW send success HTML, release port, bring MY WORK to foreground & return profile
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(
           buildCallbackHtml({
@@ -604,11 +699,13 @@ export async function startGoogleOAuthLoopback(
         focusMainWindow(getMainWindow);
         finish({
           ok: true,
+          success: true,
           idToken: tokenData.id_token,
           accessToken: tokenData.access_token,
           expiresAt,
           grantedScopes,
           account,
+          user: userProfile,
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Lỗi đổi mã xác thực lấy token.';
@@ -623,6 +720,7 @@ export async function startGoogleOAuthLoopback(
         focusMainWindow(getMainWindow);
         finish({
           ok: false,
+          success: false,
           code: 'TOKEN_EXCHANGE_FAILED',
           error: msg,
           grantedScopes: existingSession?.grantedScopes || [],
@@ -725,22 +823,131 @@ export async function revokeAndSignOutGoogle(): Promise<void> {
   clearAuthSession();
 }
 
+export async function restoreAuthSession(): Promise<ElectronAuthResult> {
+  const session = loadAuthSession();
+  if (!session) {
+    return {
+      ok: false,
+      success: false,
+      code: 'NO_SESSION',
+      grantedScopes: [],
+    };
+  }
+
+  const knownScopes = mergeScopes(tokenCache?.grantedScopes, session.grantedScopes, BASE_SCOPES);
+  const now = Date.now();
+  const cachedValid =
+    tokenCache?.accessToken && tokenCache.expiresAt - now > TOKEN_REFRESH_MARGIN_MS;
+  const storedValid =
+    session.accessToken &&
+    typeof session.expiresAt === 'number' &&
+    session.expiresAt - now > TOKEN_REFRESH_MARGIN_MS;
+
+  let accessToken = cachedValid
+    ? tokenCache!.accessToken
+    : storedValid
+    ? session.accessToken
+    : undefined;
+  let idToken = cachedValid
+    ? tokenCache!.idToken || session.idToken
+    : session.idToken;
+  let expiresAt = cachedValid
+    ? tokenCache!.expiresAt
+    : session.expiresAt;
+  let grantedScopes = knownScopes;
+  let account: AuthAccountInfo | undefined = tokenCache?.account || session.userProfile;
+
+  // Refresh silently via refresh_token when token is missing or near expiry
+  if (!accessToken && session.refreshToken) {
+    const refreshed = await refreshAccessTokenSilently();
+    if (refreshed.ok && refreshed.accessToken) {
+      accessToken = refreshed.accessToken;
+      idToken = refreshed.idToken || idToken;
+      expiresAt = refreshed.expiresAt;
+      grantedScopes = refreshed.grantedScopes.length ? refreshed.grantedScopes : knownScopes;
+      account = refreshed.account || account;
+    } else if (refreshed.error === 'invalid_grant') {
+      return {
+        ok: false,
+        success: false,
+        code: 'SESSION_EXPIRED',
+        error: 'Phiên đăng nhập Google đã hết hạn. Vui lòng đăng nhập lại.',
+        grantedScopes: [],
+      };
+    }
+  }
+
+  if (!account?.email && !session.userProfile?.email && !accessToken) {
+    return {
+      ok: false,
+      success: false,
+      code: 'NO_SESSION',
+      grantedScopes: [],
+    };
+  }
+
+  const userProfile = buildUserProfile(account, session.userProfile, accessToken);
+  if (accessToken && expiresAt) {
+    tokenCache = {
+      accessToken,
+      idToken,
+      expiresAt,
+      grantedScopes,
+      account: {
+        id: userProfile.id,
+        name: userProfile.name,
+        email: userProfile.email,
+        picture: userProfile.picture,
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    success: true,
+    user: userProfile,
+    account: {
+      id: userProfile.id,
+      name: userProfile.name,
+      email: userProfile.email,
+      picture: userProfile.picture,
+    },
+    idToken,
+    accessToken,
+    expiresAt,
+    grantedScopes,
+  };
+}
+
 export function getElectronAuthStatus(): ElectronAuthStatus {
   const { clientId } = getDesktopClientConfig();
   const session = loadAuthSession();
   const grantedScopes = mergeScopes(tokenCache?.grantedScopes, session?.grantedScopes);
-  const account = tokenCache?.account || (session?.accountEmail ? {
-    email: session.accountEmail,
-    name: session.accountName,
-    picture: session.accountPicture,
-  } : undefined);
+  const account: AuthAccountInfo | undefined =
+    tokenCache?.account ||
+    session?.userProfile ||
+    (session?.accountEmail
+      ? {
+          id: session.accountEmail,
+          email: session.accountEmail,
+          name: session.accountName,
+          picture: session.accountPicture,
+        }
+      : undefined);
+  const user =
+    account && (account.email || account.id)
+      ? buildUserProfile(account, session?.userProfile, tokenCache?.accessToken || session?.accessToken)
+      : undefined;
 
   return {
-    isSignedIn: Boolean(tokenCache?.accessToken || session?.refreshToken),
+    isSignedIn: Boolean(
+      tokenCache?.accessToken || session?.refreshToken || session?.userProfile?.email
+    ),
     hasRefreshToken: Boolean(session?.refreshToken),
     grantedScopes,
-    expiresAt: tokenCache?.expiresAt ?? null,
+    expiresAt: tokenCache?.expiresAt ?? session?.expiresAt ?? null,
     account,
+    user,
     isConfigured: Boolean(clientId),
     secureStorageAvailable: isSecureStorageAvailable(),
   };
@@ -788,6 +995,8 @@ export function registerGoogleAuthIpc(getMainWindow: () => BrowserWindow | null)
   });
 
   ipcMain.handle('auth:sign-out', () => revokeAndSignOutGoogle());
+
+  ipcMain.handle('auth:restore-session', () => restoreAuthSession());
 
   ipcMain.handle('auth:get-status', () => getElectronAuthStatus());
 

@@ -103,6 +103,55 @@ function formatReleaseNotes(notes: UpdateInfo['releaseNotes']): string {
   return '';
 }
 
+function isNoReleaseFoundError(rawMessage: string): boolean {
+  const lower = rawMessage.toLowerCase();
+  return (
+    lower.includes('404') ||
+    lower.includes('cannot find latest.yml') ||
+    lower.includes('no published versions on github') ||
+    lower.includes('releases/latest/download/latest.yml') ||
+    lower.includes('unable to find latest version')
+  );
+}
+
+function formatFriendlyUpdaterError(rawMessage: string): string {
+  const lower = rawMessage.toLowerCase();
+  if (
+    lower.includes('err_internet_disconnected') ||
+    lower.includes('enotfound') ||
+    lower.includes('etimedout') ||
+    lower.includes('econnrefused') ||
+    lower.includes('econnreset') ||
+    lower.includes('err_network') ||
+    lower.includes('fetch failed')
+  ) {
+    return 'Không thể kết nối tới máy chủ GitHub. Vui lòng kiểm tra kết nối mạng và thử lại.';
+  }
+  return 'Chưa thể kiểm tra bản cập nhật lúc này. Bạn có thể thử lại sau hoặc mở trang GitHub Releases.';
+}
+
+function buildUpdateErrorOrUpToDatePayload(
+  rawMessage: string,
+  currentVersion: string,
+  releasesUrl: string
+): UpdaterStatusPayload {
+  if (isNoReleaseFoundError(rawMessage)) {
+    return {
+      state: 'not-available',
+      currentVersion,
+      version: currentVersion,
+      releasesUrl,
+      message: `Bạn đang dùng phiên bản hiện tại (v${currentVersion}). Kho GitHub chưa có bản phát hành (Release) mới hơn.`,
+    };
+  }
+  return {
+    state: 'error',
+    currentVersion,
+    releasesUrl,
+    message: formatFriendlyUpdaterError(rawMessage),
+  };
+}
+
 let currentWindowGetter: (() => BrowserWindow | null) | null = null;
 let lastStatus: UpdaterStatusPayload = {
   state: 'idle',
@@ -147,18 +196,10 @@ export function triggerCheckForUpdates(): Promise<UpdaterStatusPayload> {
     .checkForUpdates()
     .then(() => lastStatus)
     .catch((err: unknown) => {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Không thể kết nối GitHub Releases để kiểm tra cập nhật.';
-      const errPayload: UpdaterStatusPayload = {
-        state: 'error',
-        currentVersion,
-        releasesUrl,
-        message: `Chưa thể kiểm tra bản mới (${msg}). Vui lòng kiểm tra kết nối mạng hoặc mở trang GitHub Releases.`,
-      };
-      broadcast(errPayload);
-      return errPayload;
+      const rawMsg = err instanceof Error ? err.message : String(err || '');
+      const payload = buildUpdateErrorOrUpToDatePayload(rawMsg, currentVersion, releasesUrl);
+      broadcast(payload);
+      return payload;
     });
 }
 
@@ -241,12 +282,9 @@ export function setupAutoUpdater(getMainWindow: () => BrowserWindow | null): voi
   });
 
   autoUpdater.on('error', (error: Error) => {
-    broadcast({
-      state: 'error',
-      currentVersion,
-      releasesUrl,
-      message: `Lỗi cập nhật: ${error?.message || 'Không thể kết nối GitHub Releases.'}`,
-    });
+    const rawMsg = error?.message || '';
+    const payload = buildUpdateErrorOrUpToDatePayload(rawMsg, currentVersion, releasesUrl);
+    broadcast(payload);
   });
 
   // Register IPC Handlers

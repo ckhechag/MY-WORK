@@ -286,6 +286,9 @@ export async function signInWithGoogleCredential(
 }> {
   isSigningIn = true;
   try {
+    if (!isFirebaseEnabled) {
+      throw new Error('FIREBASE_DISABLED');
+    }
     if (!idToken && !accessToken) {
       throw new Error('Thiếu mã xác thực Google (id_token / access_token).');
     }

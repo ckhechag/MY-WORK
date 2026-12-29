@@ -282,9 +282,11 @@ export const TaskManagement: React.FC<TaskManagementProps> = ({
       <aside className="lg:w-64 shrink-0 bg-slate-50/90 border-b lg:border-b-0 lg:border-r border-slate-200 flex flex-col justify-between p-4">
         <div className="space-y-6">
           <div className="flex items-center gap-2.5 px-2 pt-1">
-            <div className="w-9 h-9 rounded-xl bg-[#C1272D] text-white flex items-center justify-center font-extrabold text-sm shadow-sm shrink-0">
-              TP
-            </div>
+            <img
+              src="./logo.png"
+              alt="Logo MY WORK"
+              className="w-9 h-9 rounded-xl object-contain bg-white p-0.5 shadow-sm border border-slate-200/80 shrink-0"
+            />
             <div className="min-w-0">
               <div className="text-base font-bold text-slate-900 leading-tight truncate">Task Pro</div>
               <div className="text-[11px] text-slate-500 truncate">Quản lý công việc</div>

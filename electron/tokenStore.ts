@@ -2,8 +2,19 @@ import { app, safeStorage } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 
+export interface StoredUserProfile {
+  id: string;
+  name: string;
+  email: string;
+  picture: string;
+}
+
 export interface StoredAuthSession {
+  userProfile?: StoredUserProfile;
   refreshToken: string;
+  accessToken?: string;
+  idToken?: string;
+  expiresAt?: number;
   grantedScopes: string[];
   accountEmail?: string;
   accountName?: string;
@@ -40,11 +51,22 @@ export function isSecureStorageAvailable(): boolean {
 
 export function saveAuthSession(session: StoredAuthSession): void {
   const clean: StoredAuthSession = {
-    refreshToken: session.refreshToken,
-    grantedScopes: normalizeScopes(session.grantedScopes),
-    accountEmail: session.accountEmail,
-    accountName: session.accountName,
-    accountPicture: session.accountPicture,
+    userProfile: session.userProfile
+      ? {
+          id: session.userProfile.id,
+          name: session.userProfile.name,
+          email: session.userProfile.email,
+          picture: session.userProfile.picture,
+        }
+      : undefined,
+    refreshToken: typeof session.refreshToken === 'string' ? session.refreshToken : '',
+    accessToken: typeof session.accessToken === 'string' ? session.accessToken : undefined,
+    idToken: typeof session.idToken === 'string' ? session.idToken : undefined,
+    expiresAt: typeof session.expiresAt === 'number' ? session.expiresAt : undefined,
+    grantedScopes: normalizeScopes(session.grantedScopes || []),
+    accountEmail: session.userProfile?.email || session.accountEmail,
+    accountName: session.userProfile?.name || session.accountName,
+    accountPicture: session.userProfile?.picture || session.accountPicture,
     updatedAt: Date.now(),
   };
 
@@ -85,17 +107,47 @@ export function loadAuthSession(): StoredAuthSession | null {
     if (!encrypted || encrypted.length === 0) return null;
     const decrypted = safeStorage.decryptString(encrypted);
     const parsed = JSON.parse(decrypted) as Partial<StoredAuthSession>;
-    if (!parsed || typeof parsed.refreshToken !== 'string' || !parsed.refreshToken) {
+    if (!parsed || typeof parsed !== 'object') {
       return null;
     }
+
+    const hasRefresh = typeof parsed.refreshToken === 'string' && parsed.refreshToken.length > 0;
+    const hasAccess = typeof parsed.accessToken === 'string' && parsed.accessToken.length > 0;
+    const hasProfile = Boolean(parsed.userProfile?.id || parsed.accountEmail);
+    if (!hasRefresh && !hasAccess && !hasProfile) {
+      return null;
+    }
+
+    const userProfile: StoredUserProfile | undefined = parsed.userProfile
+      ? {
+          id: typeof parsed.userProfile.id === 'string' ? parsed.userProfile.id : '',
+          name: typeof parsed.userProfile.name === 'string' ? parsed.userProfile.name : 'Người dùng Google',
+          email: typeof parsed.userProfile.email === 'string' ? parsed.userProfile.email : '',
+          picture: typeof parsed.userProfile.picture === 'string' ? parsed.userProfile.picture : '',
+        }
+      : parsed.accountEmail
+      ? {
+          id: parsed.accountEmail,
+          name: typeof parsed.accountName === 'string' && parsed.accountName
+            ? parsed.accountName
+            : parsed.accountEmail.split('@')[0],
+          email: parsed.accountEmail,
+          picture: typeof parsed.accountPicture === 'string' ? parsed.accountPicture : '',
+        }
+      : undefined;
+
     return {
-      refreshToken: parsed.refreshToken,
+      userProfile,
+      refreshToken: typeof parsed.refreshToken === 'string' ? parsed.refreshToken : '',
+      accessToken: typeof parsed.accessToken === 'string' ? parsed.accessToken : undefined,
+      idToken: typeof parsed.idToken === 'string' ? parsed.idToken : undefined,
+      expiresAt: typeof parsed.expiresAt === 'number' ? parsed.expiresAt : undefined,
       grantedScopes: Array.isArray(parsed.grantedScopes)
         ? normalizeScopes(parsed.grantedScopes.filter((s): s is string => typeof s === 'string'))
         : [],
-      accountEmail: typeof parsed.accountEmail === 'string' ? parsed.accountEmail : undefined,
-      accountName: typeof parsed.accountName === 'string' ? parsed.accountName : undefined,
-      accountPicture: typeof parsed.accountPicture === 'string' ? parsed.accountPicture : undefined,
+      accountEmail: userProfile?.email || (typeof parsed.accountEmail === 'string' ? parsed.accountEmail : undefined),
+      accountName: userProfile?.name || (typeof parsed.accountName === 'string' ? parsed.accountName : undefined),
+      accountPicture: userProfile?.picture || (typeof parsed.accountPicture === 'string' ? parsed.accountPicture : undefined),
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
     };
   } catch {

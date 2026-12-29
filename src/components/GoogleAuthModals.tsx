@@ -80,6 +80,7 @@ interface GooglePrivacyModalProps {
   grantedScopes: string[];
   isElectron: boolean;
   isBusy: boolean;
+  firebaseSynced?: boolean;
   onClose: () => void;
   onRequestScope: (scope: string) => void;
   onSignOut: () => void;
@@ -90,6 +91,7 @@ export const GooglePrivacyModal: React.FC<GooglePrivacyModalProps> = ({
   grantedScopes,
   isElectron,
   isBusy,
+  firebaseSynced = true,
   onClose,
   onRequestScope,
   onSignOut,
@@ -182,6 +184,11 @@ export const GooglePrivacyModal: React.FC<GooglePrivacyModalProps> = ({
             <div className="min-w-0">
               <p className="text-sm font-bold text-slate-900 truncate">{user.name}</p>
               <p className="text-xs text-slate-600 truncate">{user.email}</p>
+              {isElectron && !firebaseSynced && (
+                <p className="text-[11px] font-medium text-amber-700 mt-1">
+                  Đang đồng bộ Google Drive (Lưu cục bộ)
+                </p>
+              )}
             </div>
           </div>
 
