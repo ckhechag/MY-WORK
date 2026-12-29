@@ -1,11 +1,14 @@
 import esbuild from 'esbuild';
 import fs from 'node:fs';
 import path from 'node:path';
+import { getUnifiedGitMetadata } from './git-meta.mjs';
 
 /**
  * Compiles Electron main & preload processes to CommonJS (.cjs) using esbuild.
  * - Loads local .env (without overriding existing CI / GitHub Actions process.env values).
- * - Embeds GOOGLE_DESKTOP_CLIENT_ID and GOOGLE_DESKTOP_CLIENT_SECRET at build time via esbuild `define`.
+ * - Embeds GOOGLE_DESKTOP_CLIENT_ID and GOOGLE_DESKTOP_CLIENT_SECRET at build time.
+ * - Embeds unified Git revision metadata (commitCount, commitSha, commitTimestamp, features)
+ *   and OTA_REPO_SLUG so the installed .exe compares versions accurately against OTA manifests.
  * - Logs only safe status indicators (Configured / Empty), never printing secret values.
  */
 
@@ -42,41 +45,14 @@ loadDotEnvIfPresent(path.join(ROOT, '.env'));
 const embeddedClientId = (process.env.GOOGLE_DESKTOP_CLIENT_ID || '').replace(/[\r\n]+/g, '').trim();
 const embeddedClientSecret = (process.env.GOOGLE_DESKTOP_CLIENT_SECRET || '').replace(/[\r\n]+/g, '').trim();
 
-function resolveRepoSlugFromPackageJson() {
-  try {
-    const pkgPath = path.join(ROOT, 'package.json');
-    if (!fs.existsSync(pkgPath)) return '';
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
-    const publishList = Array.isArray(pkg?.build?.publish)
-      ? pkg.build.publish
-      : pkg?.build?.publish
-      ? [pkg.build.publish]
-      : [];
-    const gh = publishList.find((p) => p && p.provider === 'github');
-    if (gh?.owner && gh?.repo && !String(gh.owner).startsWith('REPLACE_')) {
-      return `${String(gh.owner).trim()}/${String(gh.repo).trim()}`;
-    }
-    const repoField = pkg?.repository;
-    const rawUrl = typeof repoField === 'string' ? repoField : repoField?.url || '';
-    const match = String(rawUrl).match(/github\.com[/:]([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/i);
-    if (match?.[1]) return match[1].trim();
-  } catch {
-    // ignore unreadable package.json
-  }
-  return '';
-}
-
-const rawRunNumber = Number(process.env.GITHUB_RUN_NUMBER || 0);
-const bundledBuildNumber = Number.isFinite(rawRunNumber) && rawRunNumber > 0 ? Math.floor(rawRunNumber) : 0;
-const githubRepoSlug = (process.env.GITHUB_REPOSITORY || resolveRepoSlugFromPackageJson() || '')
-  .replace(/[\r\n]+/g, '')
-  .trim();
+const gitMeta = getUnifiedGitMetadata(ROOT);
+const otaRepoSlug = gitMeta.otaRepoSlug || '';
 
 console.log(
   `[build:electron] Embedded Google OAuth -> Client ID: ${embeddedClientId ? 'Configured' : 'Empty'}, Client Secret: ${embeddedClientSecret ? 'Configured' : 'Empty'}`
 );
 console.log(
-  `[build:electron] Embedded OTA Metadata -> Build #${bundledBuildNumber}, Repo: ${githubRepoSlug || 'auto (app-update.yml)'}`
+  `[build:electron] Embedded OTA Git Meta -> Rev #${gitMeta.commitCount} (${gitMeta.commitSha || 'local'}), ts=${gitMeta.commitTimestamp}, features=${gitMeta.features.length}, Repo=${otaRepoSlug || 'auto (app-update.yml)'}`
 );
 
 fs.mkdirSync(path.join(ROOT, 'dist-electron'), { recursive: true });
@@ -91,8 +67,11 @@ await esbuild.build({
   define: {
     __EMBEDDED_GOOGLE_DESKTOP_CLIENT_ID__: JSON.stringify(embeddedClientId),
     __EMBEDDED_GOOGLE_DESKTOP_CLIENT_SECRET__: JSON.stringify(embeddedClientSecret),
-    __BUNDLED_BUILD_NUMBER__: JSON.stringify(bundledBuildNumber),
-    __GITHUB_REPO_SLUG__: JSON.stringify(githubRepoSlug),
+    __BUNDLED_COMMIT_COUNT__: JSON.stringify(gitMeta.commitCount),
+    __BUNDLED_COMMIT_SHA__: JSON.stringify(gitMeta.commitSha),
+    __BUNDLED_COMMIT_TIMESTAMP__: JSON.stringify(gitMeta.commitTimestamp),
+    __BUNDLED_FEATURES_JSON__: JSON.stringify(JSON.stringify(gitMeta.features)),
+    __OTA_REPO_SLUG__: JSON.stringify(otaRepoSlug),
   },
 });
 

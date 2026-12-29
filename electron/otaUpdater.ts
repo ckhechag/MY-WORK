@@ -4,16 +4,29 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-declare const __BUNDLED_BUILD_NUMBER__: number | undefined;
-declare const __GITHUB_REPO_SLUG__: string | undefined;
+declare const __BUNDLED_COMMIT_COUNT__: number | undefined;
+declare const __BUNDLED_COMMIT_SHA__: string | undefined;
+declare const __BUNDLED_COMMIT_TIMESTAMP__: number | undefined;
+declare const __BUNDLED_FEATURES_JSON__: string | undefined;
+declare const __OTA_REPO_SLUG__: string | undefined;
+
+export interface OtaFeatureItem {
+  sha: string;
+  date: string;
+  title: string;
+  category?: string;
+}
 
 export interface OtaManifest {
   appVersion: string;
   minAppVersion: string;
-  buildNumber: number;
-  webVersion: string;
+  commitCount: number;
   commitSha: string;
+  commitTimestamp: number;
+  webVersion: string;
+  headline: string;
   changelog: string;
+  features: OtaFeatureItem[];
   zipFileName: string;
   zipUrl: string;
   sha256: string;
@@ -21,18 +34,37 @@ export interface OtaManifest {
   releasedAt: string;
 }
 
+export interface JustUpdatedInfo {
+  webVersion: string;
+  headline: string;
+  commitCount: number;
+  commitSha: string;
+  features: OtaFeatureItem[];
+}
+
 export interface OtaState {
-  activeBuildNumber: number;
+  activeCommitCount: number;
+  activeCommitSha: string;
+  activeCommitTimestamp: number;
   activeWebVersion: string;
+  activeFeatures: OtaFeatureItem[];
   activeDir: string;
   previousDir?: string;
-  previousBuildNumber?: number;
+  previousCommitCount?: number;
+  previousCommitSha?: string;
+  previousCommitTimestamp?: number;
   previousWebVersion?: string;
-  stagedBuildNumber?: number;
+  previousFeatures?: OtaFeatureItem[];
+  stagedCommitCount?: number;
+  stagedCommitSha?: string;
+  stagedCommitTimestamp?: number;
   stagedWebVersion?: string;
   stagedDir?: string;
+  stagedHeadline?: string;
   stagedChangelog?: string;
+  stagedFeatures?: OtaFeatureItem[];
   stagedSha256?: string;
+  justUpdatedInfo?: JustUpdatedInfo;
   targetAppVersion: string;
   pendingConfirm: boolean;
   lastUpdatedAt?: string;
@@ -41,8 +73,11 @@ export interface OtaState {
 export interface ActiveWebEntry {
   indexPath: string;
   source: 'ota' | 'bundled';
-  buildNumber: number;
+  commitCount: number;
+  commitSha: string;
+  commitTimestamp: number;
   webVersion: string;
+  features: OtaFeatureItem[];
   pendingConfirm: boolean;
 }
 
@@ -58,6 +93,7 @@ const OTA_STATE_FILE_NAME = 'ota-state.json';
 const OTA_TAG = 'ota-latest';
 const BOOT_HEALTH_TIMEOUT_MS = 8_000;
 const MAX_OTA_ZIP_BYTES = 80 * 1024 * 1024; // 80 MB safety cap
+const REPO_SLUG_REGEX = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const ALLOWED_GITHUB_HOSTS = new Set([
   'github.com',
   'objects.githubusercontent.com',
@@ -69,23 +105,77 @@ let bootHealthTimer: NodeJS.Timeout | null = null;
 let activeRollbackCleanup: (() => void) | null = null;
 let activeBootWindow: BrowserWindow | null = null;
 
-export function getBundledBuildNumber(): number {
-  try {
-    if (typeof __BUNDLED_BUILD_NUMBER__ === 'number' && Number.isFinite(__BUNDLED_BUILD_NUMBER__)) {
-      return Math.max(0, Math.floor(__BUNDLED_BUILD_NUMBER__));
-    }
-  } catch {
-    // ignore undefined define in plain ts-node contexts
+function sanitizeFeatures(input: unknown): OtaFeatureItem[] {
+  if (!Array.isArray(input)) return [];
+  const clean: OtaFeatureItem[] = [];
+  for (const item of input) {
+    if (!item || typeof item !== 'object') continue;
+    const raw = item as Partial<OtaFeatureItem>;
+    const title = typeof raw.title === 'string' ? raw.title.trim().slice(0, 240) : '';
+    if (!title) continue;
+    clean.push({
+      sha: typeof raw.sha === 'string' ? raw.sha.trim().slice(0, 12) : '',
+      date: typeof raw.date === 'string' ? raw.date.trim().slice(0, 40) : '',
+      title,
+      category: typeof raw.category === 'string' ? raw.category.trim().slice(0, 40) : 'Cải thiện',
+    });
+    if (clean.length >= 8) break;
   }
-  return 0;
+  return clean;
 }
 
-export function getGitHubRepoSlug(): string {
-  // 1. Embedded at build time via esbuild define
+export function getBundledGitMeta(): {
+  commitCount: number;
+  commitSha: string;
+  commitTimestamp: number;
+  features: OtaFeatureItem[];
+} {
+  let commitCount = 0;
+  let commitSha = '';
+  let commitTimestamp = 0;
+  let features: OtaFeatureItem[] = [];
+
   try {
-    if (typeof __GITHUB_REPO_SLUG__ === 'string' && __GITHUB_REPO_SLUG__.trim()) {
-      const cleaned = __GITHUB_REPO_SLUG__.trim();
-      if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleaned)) {
+    if (typeof __BUNDLED_COMMIT_COUNT__ === 'number' && Number.isFinite(__BUNDLED_COMMIT_COUNT__)) {
+      commitCount = Math.max(0, Math.floor(__BUNDLED_COMMIT_COUNT__));
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    if (typeof __BUNDLED_COMMIT_SHA__ === 'string') {
+      commitSha = __BUNDLED_COMMIT_SHA__.trim().slice(0, 7);
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    if (
+      typeof __BUNDLED_COMMIT_TIMESTAMP__ === 'number' &&
+      Number.isFinite(__BUNDLED_COMMIT_TIMESTAMP__)
+    ) {
+      commitTimestamp = Math.max(0, Math.floor(__BUNDLED_COMMIT_TIMESTAMP__));
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    if (typeof __BUNDLED_FEATURES_JSON__ === 'string' && __BUNDLED_FEATURES_JSON__.trim()) {
+      features = sanitizeFeatures(JSON.parse(__BUNDLED_FEATURES_JSON__));
+    }
+  } catch {
+    features = [];
+  }
+
+  return { commitCount, commitSha, commitTimestamp, features };
+}
+
+export function getOtaRepoSlug(): string {
+  // 1. Embedded at build time via esbuild define (OTA_RELEASE_REPO or GITHUB_REPOSITORY)
+  try {
+    if (typeof __OTA_REPO_SLUG__ === 'string' && __OTA_REPO_SLUG__.trim()) {
+      const cleaned = __OTA_REPO_SLUG__.trim();
+      if (REPO_SLUG_REGEX.test(cleaned)) {
         return cleaned;
       }
     }
@@ -101,7 +191,8 @@ export function getGitHubRepoSlug(): string {
       const ownerMatch = yml.match(/^owner:\s*['"]?([^\s'"]+)['"]?/m);
       const repoMatch = yml.match(/^repo:\s*['"]?([^\s'"]+)['"]?/m);
       if (ownerMatch?.[1] && repoMatch?.[1] && !ownerMatch[1].startsWith('REPLACE_')) {
-        return `${ownerMatch[1]}/${repoMatch[1]}`;
+        const candidate = `${ownerMatch[1]}/${repoMatch[1]}`;
+        if (REPO_SLUG_REGEX.test(candidate)) return candidate;
       }
     }
   } catch {
@@ -124,11 +215,14 @@ export function getGitHubRepoSlug(): string {
       : [];
     const gh = publishList.find((p) => p.provider === 'github');
     if (gh?.owner && gh?.repo && !gh.owner.startsWith('REPLACE_')) {
-      return `${gh.owner}/${gh.repo}`;
+      const candidate = `${gh.owner}/${gh.repo}`;
+      if (REPO_SLUG_REGEX.test(candidate)) return candidate;
     }
     const repoUrl = typeof pkg.repository === 'string' ? pkg.repository : pkg.repository?.url || '';
     const match = repoUrl.match(/github\.com[/:]([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/i);
-    if (match?.[1]) return match[1].trim();
+    if (match?.[1] && REPO_SLUG_REGEX.test(match[1].trim())) {
+      return match[1].trim();
+    }
   } catch {
     // ignore
   }
@@ -152,44 +246,93 @@ function ensureOtaRoot(): void {
   fs.mkdirSync(getOtaRootDir(), { recursive: true });
 }
 
-export function formatWebVersion(appVersion: string, buildNumber: number): string {
-  if (buildNumber > 0) {
-    return `${appVersion} (Bản cập nhật #${buildNumber})`;
+export function formatWebVersion(
+  appVersion: string,
+  commitCount: number,
+  commitSha?: string
+): string {
+  const cleanVer = String(appVersion || '1.0.0').replace(/^v/i, '');
+  if (commitCount > 0 && commitSha) {
+    return `v${cleanVer} · Rev #${commitCount} (${commitSha})`;
   }
-  return `${appVersion} (Gốc)`;
+  if (commitCount > 0) {
+    return `v${cleanVer} · Rev #${commitCount}`;
+  }
+  if (commitSha) {
+    return `v${cleanVer} (${commitSha})`;
+  }
+  return `v${cleanVer} (Gốc)`;
 }
 
 export function readOtaState(): OtaState | null {
   try {
     const raw = fs.readFileSync(getOtaStatePath(), 'utf-8');
     const parsed = JSON.parse(raw) as Partial<OtaState>;
+    // Ignore legacy run_number states cleanly (no activeCommitCount)
     if (
-      typeof parsed.activeBuildNumber !== 'number' ||
+      typeof parsed.activeCommitCount !== 'number' ||
       typeof parsed.activeDir !== 'string' ||
       typeof parsed.targetAppVersion !== 'string'
     ) {
       return null;
     }
+    const sha = typeof parsed.activeCommitSha === 'string' ? parsed.activeCommitSha : '';
     return {
-      activeBuildNumber: parsed.activeBuildNumber,
+      activeCommitCount: parsed.activeCommitCount,
+      activeCommitSha: sha,
+      activeCommitTimestamp:
+        typeof parsed.activeCommitTimestamp === 'number' ? parsed.activeCommitTimestamp : 0,
       activeWebVersion:
         typeof parsed.activeWebVersion === 'string'
           ? parsed.activeWebVersion
-          : formatWebVersion(parsed.targetAppVersion, parsed.activeBuildNumber),
+          : formatWebVersion(parsed.targetAppVersion, parsed.activeCommitCount, sha),
+      activeFeatures: sanitizeFeatures(parsed.activeFeatures),
       activeDir: parsed.activeDir,
       previousDir: typeof parsed.previousDir === 'string' ? parsed.previousDir : undefined,
-      previousBuildNumber:
-        typeof parsed.previousBuildNumber === 'number' ? parsed.previousBuildNumber : undefined,
+      previousCommitCount:
+        typeof parsed.previousCommitCount === 'number' ? parsed.previousCommitCount : undefined,
+      previousCommitSha:
+        typeof parsed.previousCommitSha === 'string' ? parsed.previousCommitSha : undefined,
+      previousCommitTimestamp:
+        typeof parsed.previousCommitTimestamp === 'number'
+          ? parsed.previousCommitTimestamp
+          : undefined,
       previousWebVersion:
         typeof parsed.previousWebVersion === 'string' ? parsed.previousWebVersion : undefined,
-      stagedBuildNumber:
-        typeof parsed.stagedBuildNumber === 'number' ? parsed.stagedBuildNumber : undefined,
+      previousFeatures: sanitizeFeatures(parsed.previousFeatures),
+      stagedCommitCount:
+        typeof parsed.stagedCommitCount === 'number' ? parsed.stagedCommitCount : undefined,
+      stagedCommitSha:
+        typeof parsed.stagedCommitSha === 'string' ? parsed.stagedCommitSha : undefined,
+      stagedCommitTimestamp:
+        typeof parsed.stagedCommitTimestamp === 'number' ? parsed.stagedCommitTimestamp : undefined,
       stagedWebVersion:
         typeof parsed.stagedWebVersion === 'string' ? parsed.stagedWebVersion : undefined,
       stagedDir: typeof parsed.stagedDir === 'string' ? parsed.stagedDir : undefined,
+      stagedHeadline:
+        typeof parsed.stagedHeadline === 'string' ? parsed.stagedHeadline : undefined,
       stagedChangelog:
         typeof parsed.stagedChangelog === 'string' ? parsed.stagedChangelog : undefined,
+      stagedFeatures: sanitizeFeatures(parsed.stagedFeatures),
       stagedSha256: typeof parsed.stagedSha256 === 'string' ? parsed.stagedSha256 : undefined,
+      justUpdatedInfo:
+        parsed.justUpdatedInfo &&
+        typeof parsed.justUpdatedInfo === 'object' &&
+        typeof parsed.justUpdatedInfo.webVersion === 'string'
+          ? {
+              webVersion: parsed.justUpdatedInfo.webVersion,
+              headline:
+                typeof parsed.justUpdatedInfo.headline === 'string'
+                  ? parsed.justUpdatedInfo.headline
+                  : '',
+              commitCount: Number(parsed.justUpdatedInfo.commitCount || 0),
+              commitSha:
+                typeof parsed.justUpdatedInfo.commitSha === 'string'
+                  ? parsed.justUpdatedInfo.commitSha
+                  : '',
+              features: sanitizeFeatures(parsed.justUpdatedInfo.features),
+            }
+          : undefined,
       targetAppVersion: parsed.targetAppVersion,
       pendingConfirm: Boolean(parsed.pendingConfirm),
       lastUpdatedAt: typeof parsed.lastUpdatedAt === 'string' ? parsed.lastUpdatedAt : undefined,
@@ -250,7 +393,13 @@ export function cleanupOldOtaDirs(keepDirs: Array<string | undefined>): void {
     );
     for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      if (!entry.name.startsWith('build-') && !entry.name.startsWith('tmp-')) continue;
+      if (
+        !entry.name.startsWith('rev-') &&
+        !entry.name.startsWith('build-') &&
+        !entry.name.startsWith('tmp-')
+      ) {
+        continue;
+      }
       const fullPath = path.resolve(root, entry.name);
       if (!keepSet.has(fullPath)) {
         safeRemoveDir(fullPath);
@@ -282,14 +431,35 @@ export function semverGte(current: string, minimum: string): boolean {
   return true;
 }
 
+/**
+ * Exact unified Git revision comparison rule:
+ * Newer iff commit SHA differs AND (commitCount is higher OR same count with newer commitTimestamp).
+ */
+export function isManifestNewer(
+  manifest: Pick<OtaManifest, 'commitCount' | 'commitSha' | 'commitTimestamp'>,
+  current: { commitCount: number; commitSha: string; commitTimestamp: number }
+): boolean {
+  const isDifferentCommit = Boolean(
+    manifest.commitSha && manifest.commitSha !== current.commitSha
+  );
+  const isNewerRevision =
+    manifest.commitCount > current.commitCount ||
+    (manifest.commitCount === current.commitCount &&
+      manifest.commitTimestamp > current.commitTimestamp);
+  return isDifferentCommit && isNewerRevision;
+}
+
 export function getActiveWebEntryPath(): ActiveWebEntry {
   const appVersion = app.getVersion();
-  const bundledBuild = getBundledBuildNumber();
+  const bundled = getBundledGitMeta();
   const bundledEntry: ActiveWebEntry = {
     indexPath: getBundledIndexPath(),
     source: 'bundled',
-    buildNumber: bundledBuild,
-    webVersion: formatWebVersion(appVersion, bundledBuild),
+    commitCount: bundled.commitCount,
+    commitSha: bundled.commitSha,
+    commitTimestamp: bundled.commitTimestamp,
+    webVersion: formatWebVersion(appVersion, bundled.commitCount, bundled.commitSha),
+    features: bundled.features,
     pendingConfirm: false,
   };
 
@@ -302,40 +472,87 @@ export function getActiveWebEntryPath(): ActiveWebEntry {
     return bundledEntry;
   }
 
-  // Case 1: User installed a newer .exe -> purge old OTA bundles and run fresh bundled dist/
-  if (state.targetAppVersion !== appVersion || bundledBuild > state.activeBuildNumber) {
+  // Case 1: User installed a newer .exe (appVersion changed or bundled Git revision is strictly newer)
+  const bundledIsNewer =
+    state.targetAppVersion !== appVersion ||
+    bundled.commitCount > state.activeCommitCount ||
+    (bundled.commitCount === state.activeCommitCount &&
+      bundled.commitTimestamp > state.activeCommitTimestamp &&
+      bundled.commitSha !== state.activeCommitSha);
+
+  if (bundledIsNewer) {
     console.log(
-      `[OTA] Detected newer bundled installer (app=${appVersion}, build=${bundledBuild}) vs state (app=${state.targetAppVersion}, build=${state.activeBuildNumber}). Clearing stale OTA cache.`
+      `[OTA] Detected newer bundled installer (app=${appVersion}, rev=${bundled.commitCount}/${bundled.commitSha}) vs state (app=${state.targetAppVersion}, rev=${state.activeCommitCount}/${state.activeCommitSha}). Clearing stale OTA cache.`
     );
     clearAllOtaFiles();
     return bundledEntry;
   }
 
-  // Case 2: Valid staged update waiting to be applied automatically on next boot
-  if (state.stagedDir && hasValidIndexHtml(state.stagedDir) && (state.stagedBuildNumber || 0) > state.activeBuildNumber) {
+  // Case 2: Valid staged update waiting to be promoted automatically on next launch
+  if (
+    state.stagedDir &&
+    hasValidIndexHtml(state.stagedDir) &&
+    state.stagedCommitCount &&
+    isManifestNewer(
+      {
+        commitCount: state.stagedCommitCount,
+        commitSha: state.stagedCommitSha || '',
+        commitTimestamp: state.stagedCommitTimestamp || 0,
+      },
+      {
+        commitCount: state.activeCommitCount,
+        commitSha: state.activeCommitSha,
+        commitTimestamp: state.activeCommitTimestamp,
+      }
+    )
+  ) {
+    const webVer =
+      state.stagedWebVersion ||
+      formatWebVersion(appVersion, state.stagedCommitCount, state.stagedCommitSha);
     const nextState: OtaState = {
-      activeBuildNumber: state.stagedBuildNumber!,
-      activeWebVersion:
-        state.stagedWebVersion || formatWebVersion(appVersion, state.stagedBuildNumber!),
+      activeCommitCount: state.stagedCommitCount,
+      activeCommitSha: state.stagedCommitSha || '',
+      activeCommitTimestamp: state.stagedCommitTimestamp || 0,
+      activeWebVersion: webVer,
+      activeFeatures: state.stagedFeatures || [],
       activeDir: state.stagedDir,
       previousDir: hasValidIndexHtml(state.activeDir) ? state.activeDir : state.previousDir,
-      previousBuildNumber: hasValidIndexHtml(state.activeDir)
-        ? state.activeBuildNumber
-        : state.previousBuildNumber,
+      previousCommitCount: hasValidIndexHtml(state.activeDir)
+        ? state.activeCommitCount
+        : state.previousCommitCount,
+      previousCommitSha: hasValidIndexHtml(state.activeDir)
+        ? state.activeCommitSha
+        : state.previousCommitSha,
+      previousCommitTimestamp: hasValidIndexHtml(state.activeDir)
+        ? state.activeCommitTimestamp
+        : state.previousCommitTimestamp,
       previousWebVersion: hasValidIndexHtml(state.activeDir)
         ? state.activeWebVersion
         : state.previousWebVersion,
+      previousFeatures: hasValidIndexHtml(state.activeDir)
+        ? state.activeFeatures
+        : state.previousFeatures,
+      justUpdatedInfo: {
+        webVersion: webVer,
+        headline: state.stagedHeadline || (state.stagedFeatures?.[0]?.title ?? ''),
+        commitCount: state.stagedCommitCount,
+        commitSha: state.stagedCommitSha || '',
+        features: state.stagedFeatures || [],
+      },
       targetAppVersion: appVersion,
       pendingConfirm: true,
       lastUpdatedAt: new Date().toISOString(),
     };
     writeOtaState(nextState);
-    console.log(`[OTA] Promoting staged OTA build #${nextState.activeBuildNumber} on launch.`);
+    console.log(`[OTA] Promoting staged OTA ${webVer} on launch.`);
     return {
       indexPath: path.join(nextState.activeDir, 'index.html'),
       source: 'ota',
-      buildNumber: nextState.activeBuildNumber,
+      commitCount: nextState.activeCommitCount,
+      commitSha: nextState.activeCommitSha,
+      commitTimestamp: nextState.activeCommitTimestamp,
       webVersion: nextState.activeWebVersion,
+      features: nextState.activeFeatures,
       pendingConfirm: true,
     };
   }
@@ -345,8 +562,11 @@ export function getActiveWebEntryPath(): ActiveWebEntry {
     return {
       indexPath: path.join(state.activeDir, 'index.html'),
       source: 'ota',
-      buildNumber: state.activeBuildNumber,
+      commitCount: state.activeCommitCount,
+      commitSha: state.activeCommitSha,
+      commitTimestamp: state.activeCommitTimestamp,
       webVersion: state.activeWebVersion,
+      features: state.activeFeatures,
       pendingConfirm: state.pendingConfirm,
     };
   }
@@ -354,8 +574,17 @@ export function getActiveWebEntryPath(): ActiveWebEntry {
   // Fallback to previousDir if valid
   if (hasValidIndexHtml(state.previousDir)) {
     const recoveredState: OtaState = {
-      activeBuildNumber: state.previousBuildNumber || bundledBuild,
-      activeWebVersion: state.previousWebVersion || formatWebVersion(appVersion, state.previousBuildNumber || bundledBuild),
+      activeCommitCount: state.previousCommitCount ?? bundled.commitCount,
+      activeCommitSha: state.previousCommitSha ?? bundled.commitSha,
+      activeCommitTimestamp: state.previousCommitTimestamp ?? bundled.commitTimestamp,
+      activeWebVersion:
+        state.previousWebVersion ||
+        formatWebVersion(
+          appVersion,
+          state.previousCommitCount ?? bundled.commitCount,
+          state.previousCommitSha ?? bundled.commitSha
+        ),
+      activeFeatures: state.previousFeatures || bundled.features,
       activeDir: state.previousDir!,
       targetAppVersion: appVersion,
       pendingConfirm: false,
@@ -365,8 +594,11 @@ export function getActiveWebEntryPath(): ActiveWebEntry {
     return {
       indexPath: path.join(recoveredState.activeDir, 'index.html'),
       source: 'ota',
-      buildNumber: recoveredState.activeBuildNumber,
+      commitCount: recoveredState.activeCommitCount,
+      commitSha: recoveredState.activeCommitSha,
+      commitTimestamp: recoveredState.activeCommitTimestamp,
       webVersion: recoveredState.activeWebVersion,
+      features: recoveredState.activeFeatures,
       pendingConfirm: false,
     };
   }
@@ -376,52 +608,70 @@ export function getActiveWebEntryPath(): ActiveWebEntry {
 
 export function getCurrentOtaInfo(): {
   appVersion: string;
-  buildNumber: number;
+  commitCount: number;
+  commitSha: string;
+  commitTimestamp: number;
   webVersion: string;
+  features: OtaFeatureItem[];
   source: 'ota' | 'bundled';
   repoSlug: string;
   pendingConfirm: boolean;
-  stagedBuildNumber?: number;
+  stagedCommitCount?: number;
+  stagedCommitSha?: string;
   stagedWebVersion?: string;
+  stagedHeadline?: string;
   stagedChangelog?: string;
+  stagedFeatures?: OtaFeatureItem[];
   stagedSha256?: string;
 } {
   const appVersion = app.getVersion();
-  const bundledBuild = getBundledBuildNumber();
+  const bundled = getBundledGitMeta();
   const state = readOtaState();
-  const repoSlug = getGitHubRepoSlug();
+  const repoSlug = getOtaRepoSlug();
 
   const useOta =
     state &&
     state.targetAppVersion === appVersion &&
-    state.activeBuildNumber >= bundledBuild &&
+    state.activeCommitCount >= bundled.commitCount &&
     hasValidIndexHtml(state.activeDir);
 
   if (useOta && state) {
     return {
       appVersion,
-      buildNumber: state.activeBuildNumber,
+      commitCount: state.activeCommitCount,
+      commitSha: state.activeCommitSha,
+      commitTimestamp: state.activeCommitTimestamp,
       webVersion: state.activeWebVersion,
+      features: state.activeFeatures.length ? state.activeFeatures : bundled.features,
       source: 'ota',
       repoSlug,
       pendingConfirm: state.pendingConfirm,
-      stagedBuildNumber: state.stagedBuildNumber,
+      stagedCommitCount: state.stagedCommitCount,
+      stagedCommitSha: state.stagedCommitSha,
       stagedWebVersion: state.stagedWebVersion,
+      stagedHeadline: state.stagedHeadline,
       stagedChangelog: state.stagedChangelog,
+      stagedFeatures: state.stagedFeatures,
       stagedSha256: state.stagedSha256,
     };
   }
 
   return {
     appVersion,
-    buildNumber: bundledBuild,
-    webVersion: formatWebVersion(appVersion, bundledBuild),
+    commitCount: bundled.commitCount,
+    commitSha: bundled.commitSha,
+    commitTimestamp: bundled.commitTimestamp,
+    webVersion: formatWebVersion(appVersion, bundled.commitCount, bundled.commitSha),
+    features: bundled.features,
     source: 'bundled',
     repoSlug,
     pendingConfirm: false,
-    stagedBuildNumber: state?.stagedBuildNumber,
+    stagedCommitCount: state?.stagedCommitCount,
+    stagedCommitSha: state?.stagedCommitSha,
     stagedWebVersion: state?.stagedWebVersion,
+    stagedHeadline: state?.stagedHeadline,
     stagedChangelog: state?.stagedChangelog,
+    stagedFeatures: state?.stagedFeatures,
     stagedSha256: state?.stagedSha256,
   };
 }
@@ -445,7 +695,7 @@ export function rollbackOta(
 ): void {
   clearBootHealthTimer();
   const appVersion = app.getVersion();
-  const bundledBuild = getBundledBuildNumber();
+  const bundled = getBundledGitMeta();
   const state = readOtaState();
   const failedDir = state?.activeDir;
 
@@ -454,10 +704,17 @@ export function rollbackOta(
   let targetEntry: ActiveWebEntry;
   if (state?.previousDir && state.previousDir !== failedDir && hasValidIndexHtml(state.previousDir)) {
     const recoveredState: OtaState = {
-      activeBuildNumber: state.previousBuildNumber || bundledBuild,
+      activeCommitCount: state.previousCommitCount ?? bundled.commitCount,
+      activeCommitSha: state.previousCommitSha ?? bundled.commitSha,
+      activeCommitTimestamp: state.previousCommitTimestamp ?? bundled.commitTimestamp,
       activeWebVersion:
         state.previousWebVersion ||
-        formatWebVersion(appVersion, state.previousBuildNumber || bundledBuild),
+        formatWebVersion(
+          appVersion,
+          state.previousCommitCount ?? bundled.commitCount,
+          state.previousCommitSha ?? bundled.commitSha
+        ),
+      activeFeatures: state.previousFeatures || bundled.features,
       activeDir: state.previousDir,
       targetAppVersion: appVersion,
       pendingConfirm: false,
@@ -468,8 +725,11 @@ export function rollbackOta(
     targetEntry = {
       indexPath: path.join(recoveredState.activeDir, 'index.html'),
       source: 'ota',
-      buildNumber: recoveredState.activeBuildNumber,
+      commitCount: recoveredState.activeCommitCount,
+      commitSha: recoveredState.activeCommitSha,
+      commitTimestamp: recoveredState.activeCommitTimestamp,
       webVersion: recoveredState.activeWebVersion,
+      features: recoveredState.activeFeatures,
       pendingConfirm: false,
     };
   } else {
@@ -477,8 +737,11 @@ export function rollbackOta(
     targetEntry = {
       indexPath: getBundledIndexPath(),
       source: 'bundled',
-      buildNumber: bundledBuild,
-      webVersion: formatWebVersion(appVersion, bundledBuild),
+      commitCount: bundled.commitCount,
+      commitSha: bundled.commitSha,
+      commitTimestamp: bundled.commitTimestamp,
+      webVersion: formatWebVersion(appVersion, bundled.commitCount, bundled.commitSha),
+      features: bundled.features,
       pendingConfirm: false,
     };
   }
@@ -491,8 +754,6 @@ export function rollbackOta(
 
 /**
  * Starts the 8-second Auto-Rollback Guard after loading a newly activated OTA bundle.
- * If the renderer fails to call confirmBootHealthy() within 8s (or crashes / fails to load),
- * MY WORK automatically restores the previous stable bundle or the bundled .exe dist/.
  */
 export function startBootHealthGuard(
   win: BrowserWindow,
@@ -541,43 +802,53 @@ export function startBootHealthGuard(
 
 /**
  * Called by React App.tsx immediately after mounting cleanly.
- * Marks active OTA bundle as healthy and removes obsolete older bundles.
+ * Disarms rollback timer, cleans old OTA folders, and returns & clears `justUpdatedInfo`.
  */
 export function confirmBootHealthy(): {
   ok: boolean;
   source: 'ota' | 'bundled';
   webVersion: string;
-  buildNumber: number;
+  commitCount: number;
+  commitSha: string;
+  features: OtaFeatureItem[];
+  justUpdatedInfo?: JustUpdatedInfo;
 } {
   clearBootHealthTimer();
   const appVersion = app.getVersion();
-  const bundledBuild = getBundledBuildNumber();
+  const bundled = getBundledGitMeta();
   const state = readOtaState();
 
   if (state && state.targetAppVersion === appVersion && hasValidIndexHtml(state.activeDir)) {
-    if (state.pendingConfirm) {
+    const justUpdated = state.justUpdatedInfo;
+    if (state.pendingConfirm || justUpdated) {
       const confirmed: OtaState = {
         ...state,
         pendingConfirm: false,
+        justUpdatedInfo: undefined,
         lastUpdatedAt: new Date().toISOString(),
       };
       writeOtaState(confirmed);
-      console.log(`[OTA] Boot health confirmed for build #${confirmed.activeBuildNumber}.`);
+      console.log(`[OTA] Boot health confirmed for ${confirmed.activeWebVersion}.`);
     }
     cleanupOldOtaDirs([state.activeDir, state.previousDir, state.stagedDir]);
     return {
       ok: true,
       source: 'ota',
       webVersion: state.activeWebVersion,
-      buildNumber: state.activeBuildNumber,
+      commitCount: state.activeCommitCount,
+      commitSha: state.activeCommitSha,
+      features: state.activeFeatures.length ? state.activeFeatures : bundled.features,
+      justUpdatedInfo: justUpdated,
     };
   }
 
   return {
     ok: true,
     source: 'bundled',
-    webVersion: formatWebVersion(appVersion, bundledBuild),
-    buildNumber: bundledBuild,
+    webVersion: formatWebVersion(appVersion, bundled.commitCount, bundled.commitSha),
+    commitCount: bundled.commitCount,
+    commitSha: bundled.commitSha,
+    features: bundled.features,
   };
 }
 
@@ -593,7 +864,8 @@ function isAllowedGitHubUrl(rawUrl: string): boolean {
 
 export type OtaManifestCheckResult =
   | { status: 'ok'; manifest: OtaManifest }
-  | { status: 'not-found'; message: string }
+  | { status: 'repo-unreachable'; message: string; httpStatus?: number }
+  | { status: 'offline'; message: string }
   | { status: 'error'; message: string };
 
 function isValidManifestShape(data: unknown): data is OtaManifest {
@@ -602,9 +874,11 @@ function isValidManifestShape(data: unknown): data is OtaManifest {
   return (
     typeof m.appVersion === 'string' &&
     typeof m.minAppVersion === 'string' &&
-    typeof m.buildNumber === 'number' &&
-    Number.isFinite(m.buildNumber) &&
-    m.buildNumber > 0 &&
+    typeof m.commitCount === 'number' &&
+    Number.isFinite(m.commitCount) &&
+    m.commitCount > 0 &&
+    typeof m.commitSha === 'string' &&
+    m.commitSha.trim().length >= 4 &&
     typeof m.webVersion === 'string' &&
     typeof m.zipUrl === 'string' &&
     isAllowedGitHubUrl(m.zipUrl) &&
@@ -614,11 +888,12 @@ function isValidManifestShape(data: unknown): data is OtaManifest {
 }
 
 export async function fetchOtaManifest(repoSlug?: string): Promise<OtaManifestCheckResult> {
-  const slug = (repoSlug || getGitHubRepoSlug()).trim();
-  if (!slug) {
+  const slug = (repoSlug || getOtaRepoSlug()).trim();
+  if (!slug || !REPO_SLUG_REGEX.test(slug)) {
     return {
-      status: 'not-found',
-      message: 'Chưa cấu hình kho GitHub phát hành gói OTA.',
+      status: 'repo-unreachable',
+      message:
+        'Chưa cấu hình kho GitHub phát hành gói OTA (OTA_RELEASE_REPO hoặc GITHUB_REPOSITORY).',
     };
   }
 
@@ -640,17 +915,18 @@ export async function fetchOtaManifest(repoSlug?: string): Promise<OtaManifestCh
       },
     });
 
-    if (res.status === 404) {
+    if (res.status === 404 || res.status === 401 || res.status === 403) {
       return {
-        status: 'not-found',
-        message: 'Kho GitHub chưa có gói cập nhật tính năng nóng (tag ota-latest).',
+        status: 'repo-unreachable',
+        httpStatus: res.status,
+        message: `Không thể đọc gói cập nhật từ GitHub (${slug}). Nguyên nhân thường gặp: kho GitHub đang ở chế độ Riêng tư (Private) hoặc chưa chạy xong bản phát hành ota-latest.`,
       };
     }
 
     if (!res.ok) {
       return {
         status: 'error',
-        message: `Không thể đọc chỉ mục cập nhật OTA (HTTP ${res.status}).`,
+        message: `Không thể đọc chỉ mục cập nhật OTA từ GitHub (HTTP ${res.status}).`,
       };
     }
 
@@ -658,20 +934,35 @@ export async function fetchOtaManifest(repoSlug?: string): Promise<OtaManifestCh
     if (!isValidManifestShape(data)) {
       return {
         status: 'error',
-        message: 'Tệp chỉ mục ota-manifest.json không hợp lệ hoặc thiếu chữ ký SHA-256.',
+        message:
+          'Tệp chỉ mục ota-manifest.json trên GitHub chưa đúng chuẩn mới (thiếu commitCount/commitSha hoặc mã SHA-256). Hãy đẩy commit mới để chạy lại workflow auto-ota-update.yml.',
       };
     }
+
+    const cleanFeatures = sanitizeFeatures(data.features);
+    const headline =
+      typeof data.headline === 'string' && data.headline.trim()
+        ? data.headline.trim().slice(0, 240)
+        : cleanFeatures[0]?.title || `Cập nhật ${data.webVersion}`;
 
     return {
       status: 'ok',
       manifest: {
         ...data,
+        commitSha: data.commitSha.trim().slice(0, 7),
+        commitTimestamp:
+          typeof data.commitTimestamp === 'number' && Number.isFinite(data.commitTimestamp)
+            ? Math.floor(data.commitTimestamp)
+            : 0,
+        headline,
+        features: cleanFeatures,
         sha256: data.sha256.trim().toLowerCase(),
         changelog: typeof data.changelog === 'string' ? data.changelog.slice(0, 4000) : '',
-        commitSha: typeof data.commitSha === 'string' ? data.commitSha.slice(0, 16) : '',
-        zipFileName: typeof data.zipFileName === 'string' ? data.zipFileName : 'my-work-ota-bundle.zip',
+        zipFileName:
+          typeof data.zipFileName === 'string' ? data.zipFileName : 'my-work-ota-bundle.zip',
         sizeBytes: typeof data.sizeBytes === 'number' && data.sizeBytes >= 0 ? data.sizeBytes : 0,
-        releasedAt: typeof data.releasedAt === 'string' ? data.releasedAt : new Date().toISOString(),
+        releasedAt:
+          typeof data.releasedAt === 'string' ? data.releasedAt : new Date().toISOString(),
       },
     };
   } catch (err) {
@@ -686,8 +977,8 @@ export async function fetchOtaManifest(repoSlug?: string): Promise<OtaManifestCh
       lower.includes('fetch failed')
     ) {
       return {
-        status: 'error',
-        message: 'Không thể kết nối tới GitHub để kiểm tra tính năng mới. Vui lòng kiểm tra mạng.',
+        status: 'offline',
+        message: 'Không có kết nối mạng tới GitHub. Sẽ tự động kiểm tra lại sau.',
       };
     }
     return {
@@ -720,7 +1011,7 @@ function extractZipSafely(zipPath: string, targetDir: string): void {
       throw new Error(`Phát hiện đường dẫn không an toàn trong gói OTA: ${rawName}`);
     }
 
-    // Reject symlink entries (POSIX mode 0120000 in upper 16 bits of external attr)
+    // Reject symlink entries
     const unixMode = (entry.attr >>> 16) & 0o170000;
     if (unixMode === 0o120000) {
       throw new Error('Phát hiện liên kết symbolic không được phép trong gói OTA.');
@@ -748,16 +1039,23 @@ function extractZipSafely(zipPath: string, targetDir: string): void {
 export async function downloadAndStageOtaBundle(
   manifest: OtaManifest,
   onProgress?: (progress: OtaDownloadProgress) => void
-): Promise<{ stagedDir: string; buildNumber: number; webVersion: string; sha256: string }> {
+): Promise<{
+  stagedDir: string;
+  commitCount: number;
+  commitSha: string;
+  webVersion: string;
+  sha256: string;
+}> {
   if (!isAllowedGitHubUrl(manifest.zipUrl)) {
     throw new Error('URL tải gói OTA không nằm trên máy chủ GitHub hợp lệ.');
   }
 
   ensureOtaRoot();
   const root = getOtaRootDir();
-  const tmpZipPath = path.join(root, `tmp-build-${manifest.buildNumber}-${Date.now()}.zip`);
-  const tmpExtractDir = path.join(root, `tmp-extract-${manifest.buildNumber}-${Date.now()}`);
-  const finalBuildDir = path.join(root, `build-${manifest.buildNumber}`);
+  const revFolderName = `rev-${manifest.commitCount}-${manifest.commitSha}`;
+  const tmpZipPath = path.join(root, `tmp-${revFolderName}-${Date.now()}.zip`);
+  const tmpExtractDir = path.join(root, `tmp-extract-${revFolderName}-${Date.now()}`);
+  const finalBuildDir = path.join(root, revFolderName);
 
   try {
     const res = await net.fetch(manifest.zipUrl, {
@@ -765,6 +1063,7 @@ export async function downloadAndStageOtaBundle(
       redirect: 'follow',
       headers: {
         'Cache-Control': 'no-cache',
+        Pragma: 'no-cache',
       },
     });
 
@@ -772,7 +1071,6 @@ export async function downloadAndStageOtaBundle(
       throw new Error(`Tải gói cập nhật OTA thất bại (HTTP ${res.status}).`);
     }
 
-    // Double-check final redirected host
     if (res.url && !isAllowedGitHubUrl(res.url)) {
       throw new Error('Chuyển hướng tải gói OTA tới máy chủ không được phép.');
     }
@@ -829,11 +1127,11 @@ export async function downloadAndStageOtaBundle(
       await new Promise<void>((resolve) => outStream.end(() => resolve()));
     }
 
-    // Strict SHA-256 verification before any extraction
+    // Strict SHA-256 verification before extracting
     const actualSha256 = hasher.digest('hex').toLowerCase();
     if (!verifySha256Hex(actualSha256, manifest.sha256)) {
       throw new Error(
-        'Kiểm tra toàn vẹn SHA-256 thất bại! Gói cập nhật có thể bị lỗi khi tải và đã được xóa an toàn.'
+        'Kiểm tra toàn vẹn SHA-256 thất bại! Gói cập nhật đã được xóa an toàn.'
       );
     }
 
@@ -844,10 +1142,8 @@ export async function downloadAndStageOtaBundle(
       bytesPerSecond: Math.round(transferred / Math.max(0.05, (Date.now() - startedAt) / 1000)),
     });
 
-    // Safe extraction to temp folder first
     extractZipSafely(tmpZipPath, tmpExtractDir);
 
-    // Handle optional single top-level wrapper folder (just in case)
     let sourceDir = tmpExtractDir;
     if (!fs.existsSync(path.join(sourceDir, 'index.html'))) {
       const children = fs.readdirSync(tmpExtractDir, { withFileTypes: true });
@@ -863,7 +1159,6 @@ export async function downloadAndStageOtaBundle(
       throw new Error('Gói OTA giải nén thành công nhưng thiếu tệp khởi chạy index.html.');
     }
 
-    // Move into final build folder cleanly
     safeRemoveDir(finalBuildDir);
     if (sourceDir === tmpExtractDir) {
       fs.renameSync(tmpExtractDir, finalBuildDir);
@@ -874,32 +1169,36 @@ export async function downloadAndStageOtaBundle(
 
     const appVersion = app.getVersion();
     const prevState = readOtaState();
-    const bundledBuild = getBundledBuildNumber();
+    const bundled = getBundledGitMeta();
+    const isSameApp = prevState && prevState.targetAppVersion === appVersion;
+    const webVer =
+      manifest.webVersion || formatWebVersion(appVersion, manifest.commitCount, manifest.commitSha);
+
     const stagedState: OtaState = {
-      activeBuildNumber:
-        prevState && prevState.targetAppVersion === appVersion
-          ? prevState.activeBuildNumber
-          : bundledBuild,
-      activeWebVersion:
-        prevState && prevState.targetAppVersion === appVersion
-          ? prevState.activeWebVersion
-          : formatWebVersion(appVersion, bundledBuild),
-      activeDir:
-        prevState && prevState.targetAppVersion === appVersion ? prevState.activeDir : '',
-      previousDir:
-        prevState && prevState.targetAppVersion === appVersion ? prevState.previousDir : undefined,
-      previousBuildNumber:
-        prevState && prevState.targetAppVersion === appVersion
-          ? prevState.previousBuildNumber
-          : undefined,
-      previousWebVersion:
-        prevState && prevState.targetAppVersion === appVersion
-          ? prevState.previousWebVersion
-          : undefined,
-      stagedBuildNumber: manifest.buildNumber,
-      stagedWebVersion: manifest.webVersion || formatWebVersion(appVersion, manifest.buildNumber),
+      activeCommitCount: isSameApp ? prevState.activeCommitCount : bundled.commitCount,
+      activeCommitSha: isSameApp ? prevState.activeCommitSha : bundled.commitSha,
+      activeCommitTimestamp: isSameApp
+        ? prevState.activeCommitTimestamp
+        : bundled.commitTimestamp,
+      activeWebVersion: isSameApp
+        ? prevState.activeWebVersion
+        : formatWebVersion(appVersion, bundled.commitCount, bundled.commitSha),
+      activeFeatures: isSameApp ? prevState.activeFeatures : bundled.features,
+      activeDir: isSameApp ? prevState.activeDir : '',
+      previousDir: isSameApp ? prevState.previousDir : undefined,
+      previousCommitCount: isSameApp ? prevState.previousCommitCount : undefined,
+      previousCommitSha: isSameApp ? prevState.previousCommitSha : undefined,
+      previousCommitTimestamp: isSameApp ? prevState.previousCommitTimestamp : undefined,
+      previousWebVersion: isSameApp ? prevState.previousWebVersion : undefined,
+      previousFeatures: isSameApp ? prevState.previousFeatures : undefined,
+      stagedCommitCount: manifest.commitCount,
+      stagedCommitSha: manifest.commitSha,
+      stagedCommitTimestamp: manifest.commitTimestamp,
+      stagedWebVersion: webVer,
       stagedDir: finalBuildDir,
+      stagedHeadline: manifest.headline,
       stagedChangelog: manifest.changelog,
+      stagedFeatures: manifest.features,
       stagedSha256: actualSha256,
       targetAppVersion: appVersion,
       pendingConfirm: prevState?.pendingConfirm ?? false,
@@ -910,8 +1209,9 @@ export async function downloadAndStageOtaBundle(
 
     return {
       stagedDir: finalBuildDir,
-      buildNumber: manifest.buildNumber,
-      webVersion: stagedState.stagedWebVersion!,
+      commitCount: manifest.commitCount,
+      commitSha: manifest.commitSha,
+      webVersion: webVer,
       sha256: actualSha256,
     };
   } finally {
@@ -925,19 +1225,25 @@ export async function downloadAndStageOtaBundle(
 }
 
 /**
- * Promotes the staged OTA bundle as active (pendingConfirm = true),
- * reloads BrowserWindow directly into the new bundle in ~2 seconds without reinstalling .exe,
+ * Promotes the staged OTA bundle as active (pendingConfirm = true, records justUpdatedInfo),
+ * reloads BrowserWindow directly into the new bundle without reinstalling .exe,
  * and arms the 8-second Auto-Rollback Guard.
  */
 export async function applyStagedOtaNow(
   win: BrowserWindow | null,
   onRolledBack?: (entry: ActiveWebEntry, reason: string) => void
-): Promise<{ ok: boolean; error?: string; webVersion?: string; buildNumber?: number }> {
+): Promise<{
+  ok: boolean;
+  error?: string;
+  webVersion?: string;
+  commitCount?: number;
+  commitSha?: string;
+}> {
   const appVersion = app.getVersion();
-  const bundledBuild = getBundledBuildNumber();
+  const bundled = getBundledGitMeta();
   const state = readOtaState();
 
-  if (!state?.stagedDir || !hasValidIndexHtml(state.stagedDir) || !state.stagedBuildNumber) {
+  if (!state?.stagedDir || !hasValidIndexHtml(state.stagedDir) || !state.stagedCommitCount) {
     return {
       ok: false,
       error: 'Không tìm thấy gói tính năng OTA đã tải sẵn để áp dụng.',
@@ -947,18 +1253,41 @@ export async function applyStagedOtaNow(
   const prevValidActive =
     state.targetAppVersion === appVersion && hasValidIndexHtml(state.activeDir);
 
+  const webVer =
+    state.stagedWebVersion ||
+    formatWebVersion(appVersion, state.stagedCommitCount, state.stagedCommitSha);
+
   const promotedState: OtaState = {
-    activeBuildNumber: state.stagedBuildNumber,
-    activeWebVersion:
-      state.stagedWebVersion || formatWebVersion(appVersion, state.stagedBuildNumber),
+    activeCommitCount: state.stagedCommitCount,
+    activeCommitSha: state.stagedCommitSha || '',
+    activeCommitTimestamp: state.stagedCommitTimestamp || 0,
+    activeWebVersion: webVer,
+    activeFeatures: state.stagedFeatures || [],
     activeDir: state.stagedDir,
     previousDir: prevValidActive ? state.activeDir : state.previousDir,
-    previousBuildNumber: prevValidActive
-      ? state.activeBuildNumber
-      : state.previousBuildNumber ?? bundledBuild,
+    previousCommitCount: prevValidActive
+      ? state.activeCommitCount
+      : state.previousCommitCount ?? bundled.commitCount,
+    previousCommitSha: prevValidActive
+      ? state.activeCommitSha
+      : state.previousCommitSha ?? bundled.commitSha,
+    previousCommitTimestamp: prevValidActive
+      ? state.activeCommitTimestamp
+      : state.previousCommitTimestamp ?? bundled.commitTimestamp,
     previousWebVersion: prevValidActive
       ? state.activeWebVersion
-      : state.previousWebVersion ?? formatWebVersion(appVersion, bundledBuild),
+      : state.previousWebVersion ??
+        formatWebVersion(appVersion, bundled.commitCount, bundled.commitSha),
+    previousFeatures: prevValidActive
+      ? state.activeFeatures
+      : state.previousFeatures || bundled.features,
+    justUpdatedInfo: {
+      webVersion: webVer,
+      headline: state.stagedHeadline || state.stagedFeatures?.[0]?.title || '',
+      commitCount: state.stagedCommitCount,
+      commitSha: state.stagedCommitSha || '',
+      features: state.stagedFeatures || [],
+    },
     targetAppVersion: appVersion,
     pendingConfirm: true,
     lastUpdatedAt: new Date().toISOString(),
@@ -974,6 +1303,7 @@ export async function applyStagedOtaNow(
   return {
     ok: true,
     webVersion: promotedState.activeWebVersion,
-    buildNumber: promotedState.activeBuildNumber,
+    commitCount: promotedState.activeCommitCount,
+    commitSha: promotedState.activeCommitSha,
   };
 }

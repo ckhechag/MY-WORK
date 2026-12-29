@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   ActiveWebEntry,
+  JustUpdatedInfo,
+  OtaFeatureItem,
   OtaManifest,
   applyStagedOtaNow,
   clearBootHealthTimer,
@@ -11,7 +13,8 @@ import {
   downloadAndStageOtaBundle,
   fetchOtaManifest,
   getCurrentOtaInfo,
-  getGitHubRepoSlug,
+  getOtaRepoSlug,
+  isManifestNewer,
   semverGte,
 } from './otaUpdater';
 
@@ -19,12 +22,15 @@ export type UpdaterStatusState =
   | 'idle'
   | 'checking'
   | 'available'
+  | 'up-to-date'
   | 'not-available'
   | 'downloading'
   | 'downloaded'
   | 'ota-available'
   | 'ota-downloading'
-  | 'ota-ready'
+  | 'ota-ready-auto-apply'
+  | 'repo-unreachable'
+  | 'offline'
   | 'rolled-back'
   | 'error';
 
@@ -33,12 +39,18 @@ export interface UpdaterStatusPayload {
   kind?: 'ota' | 'exe';
   currentVersion: string;
   currentWebVersion?: string;
-  currentBuildNumber?: number;
+  currentCommitCount?: number;
+  currentCommitSha?: string;
   source?: 'ota' | 'bundled';
   version?: string;
   webVersion?: string;
-  buildNumber?: number;
+  commitCount?: number;
   commitSha?: string;
+  commitTimestamp?: number;
+  headline?: string;
+  features?: OtaFeatureItem[];
+  autoApplySeconds?: number;
+  checkedAt?: string;
   sha256?: string;
   sizeBytes?: number;
   releaseNotes?: string;
@@ -50,10 +62,12 @@ export interface UpdaterStatusPayload {
   message?: string;
   releasesUrl?: string;
   repoSlug?: string;
+  justUpdatedInfo?: JustUpdatedInfo;
 }
 
-const THIRTY_MINUTES_MS = 30 * 60 * 1000;
-const INITIAL_DELAY_MS = 4_000;
+const FIFTEEN_MINUTES_MS = 15 * 60 * 1000;
+const INITIAL_DELAY_MS = 3_000;
+const AUTO_APPLY_COUNTDOWN_SECONDS = 4;
 
 interface UpdaterPrefs {
   autoDownload: boolean;
@@ -69,7 +83,7 @@ function readPrefs(): UpdaterPrefs {
     const parsed = JSON.parse(raw) as Partial<UpdaterPrefs>;
     return { autoDownload: parsed.autoDownload !== false };
   } catch {
-    // Enabled by default for seamless background OTA hot-updates
+    // Enabled by default: auto-check, auto-download, and auto-apply after 4s countdown
     return { autoDownload: true };
   }
 }
@@ -83,7 +97,7 @@ function writePrefs(prefs: UpdaterPrefs): void {
 }
 
 export function getGitHubReleasesUrl(): string {
-  const slug = getGitHubRepoSlug();
+  const slug = getOtaRepoSlug();
   if (slug) {
     return `https://github.com/${slug}/releases`;
   }
@@ -101,10 +115,12 @@ function formatReleaseNotes(notes: UpdateInfo['releaseNotes']): string {
   return '';
 }
 
-function isNoReleaseFoundError(rawMessage: string): boolean {
+function isRepoUnreachableError(rawMessage: string): boolean {
   const lower = rawMessage.toLowerCase();
   return (
     lower.includes('404') ||
+    lower.includes('401') ||
+    lower.includes('403') ||
     lower.includes('cannot find latest.yml') ||
     lower.includes('no published versions on github') ||
     lower.includes('releases/latest/download/latest.yml') ||
@@ -112,9 +128,9 @@ function isNoReleaseFoundError(rawMessage: string): boolean {
   );
 }
 
-function formatFriendlyUpdaterError(rawMessage: string): string {
+function isOfflineError(rawMessage: string): boolean {
   const lower = rawMessage.toLowerCase();
-  if (
+  return (
     lower.includes('err_internet_disconnected') ||
     lower.includes('enotfound') ||
     lower.includes('etimedout') ||
@@ -122,10 +138,7 @@ function formatFriendlyUpdaterError(rawMessage: string): string {
     lower.includes('econnreset') ||
     lower.includes('err_network') ||
     lower.includes('fetch failed')
-  ) {
-    return 'Không thể kết nối tới máy chủ GitHub. Vui lòng kiểm tra kết nối mạng và thử lại.';
-  }
-  return 'Chưa thể kiểm tra bản cập nhật lúc này. Bạn có thể thử lại sau hoặc mở trang GitHub Releases.';
+  );
 }
 
 function withCurrentMeta(payload: UpdaterStatusPayload): UpdaterStatusPayload {
@@ -134,7 +147,8 @@ function withCurrentMeta(payload: UpdaterStatusPayload): UpdaterStatusPayload {
     ...payload,
     currentVersion: info.appVersion,
     currentWebVersion: info.webVersion,
-    currentBuildNumber: info.buildNumber,
+    currentCommitCount: info.commitCount,
+    currentCommitSha: info.commitSha,
     source: info.source,
     repoSlug: info.repoSlug || payload.repoSlug,
     releasesUrl: payload.releasesUrl || getGitHubReleasesUrl(),
@@ -168,13 +182,18 @@ export function notifyOtaRolledBack(entry: ActiveWebEntry, reason: string): void
     kind: 'ota',
     currentVersion: app.getVersion(),
     currentWebVersion: entry.webVersion,
-    currentBuildNumber: entry.buildNumber,
+    currentCommitCount: entry.commitCount,
+    currentCommitSha: entry.commitSha,
     source: entry.source,
+    features: entry.features,
     message: `Đã tự động khôi phục về ${entry.webVersion} để tránh lỗi khởi chạy (${reason}).`,
   });
 }
 
-async function runOtaDownload(manifest: OtaManifest): Promise<UpdaterStatusPayload> {
+async function runOtaDownload(
+  manifest: OtaManifest,
+  autoApplyEnabled: boolean
+): Promise<UpdaterStatusPayload> {
   const currentVersion = app.getVersion();
   const releasesUrl = getGitHubReleasesUrl();
 
@@ -184,8 +203,11 @@ async function runOtaDownload(manifest: OtaManifest): Promise<UpdaterStatusPaylo
     currentVersion,
     version: manifest.appVersion,
     webVersion: manifest.webVersion,
-    buildNumber: manifest.buildNumber,
+    commitCount: manifest.commitCount,
     commitSha: manifest.commitSha,
+    commitTimestamp: manifest.commitTimestamp,
+    headline: manifest.headline,
+    features: manifest.features,
     sha256: manifest.sha256,
     sizeBytes: manifest.sizeBytes,
     releaseNotes: manifest.changelog,
@@ -205,8 +227,11 @@ async function runOtaDownload(manifest: OtaManifest): Promise<UpdaterStatusPaylo
         currentVersion,
         version: manifest.appVersion,
         webVersion: manifest.webVersion,
-        buildNumber: manifest.buildNumber,
+        commitCount: manifest.commitCount,
         commitSha: manifest.commitSha,
+        commitTimestamp: manifest.commitTimestamp,
+        headline: manifest.headline,
+        features: manifest.features,
         sha256: manifest.sha256,
         sizeBytes: manifest.sizeBytes,
         releaseNotes: manifest.changelog,
@@ -222,20 +247,27 @@ async function runOtaDownload(manifest: OtaManifest): Promise<UpdaterStatusPaylo
 
     pendingOtaManifest = manifest;
     const readyPayload: UpdaterStatusPayload = {
-      state: 'ota-ready',
+      state: 'ota-ready-auto-apply',
       kind: 'ota',
       currentVersion,
       version: manifest.appVersion,
       webVersion: staged.webVersion,
-      buildNumber: staged.buildNumber,
-      commitSha: manifest.commitSha,
+      commitCount: staged.commitCount,
+      commitSha: staged.commitSha,
+      commitTimestamp: manifest.commitTimestamp,
+      headline: manifest.headline,
+      features: manifest.features,
+      autoApplySeconds: autoApplyEnabled ? AUTO_APPLY_COUNTDOWN_SECONDS : 0,
       sha256: staged.sha256,
       sizeBytes: manifest.sizeBytes,
       releaseNotes: manifest.changelog,
       releaseDate: manifest.releasedAt,
       percent: 100,
+      checkedAt: new Date().toISOString(),
       releasesUrl,
-      message: `Đã tải xong tính năng mới ${staged.webVersion}! Bấm "Áp dụng ngay" (2 giây, không cần cài lại).`,
+      message: autoApplyEnabled
+        ? `Đã tải xong tính năng mới — Tự động áp dụng sau ${AUTO_APPLY_COUNTDOWN_SECONDS} giây...`
+        : `Đã tải xong tính năng mới ${staged.webVersion}! Bấm "Áp dụng ngay" để kích hoạt.`,
     };
     broadcast(readyPayload);
     return readyPayload;
@@ -247,8 +279,11 @@ async function runOtaDownload(manifest: OtaManifest): Promise<UpdaterStatusPaylo
       currentVersion,
       version: manifest.appVersion,
       webVersion: manifest.webVersion,
-      buildNumber: manifest.buildNumber,
+      commitCount: manifest.commitCount,
+      commitSha: manifest.commitSha,
+      features: manifest.features,
       releasesUrl,
+      checkedAt: new Date().toISOString(),
       message: msg,
     };
     broadcast(errorPayload);
@@ -256,30 +291,45 @@ async function runOtaDownload(manifest: OtaManifest): Promise<UpdaterStatusPaylo
   }
 }
 
-async function runCoreExeUpdateCheck(): Promise<UpdaterStatusPayload> {
+async function runCoreExeUpdateCheck(
+  fallbackFeatures: OtaFeatureItem[] = []
+): Promise<UpdaterStatusPayload> {
   const currentVersion = app.getVersion();
   const releasesUrl = getGitHubReleasesUrl();
+  const slug = getOtaRepoSlug();
   try {
     await autoUpdater.checkForUpdates();
     return lastStatus;
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err || '');
-    const info = getCurrentOtaInfo();
-    const payload: UpdaterStatusPayload = isNoReleaseFoundError(rawMsg)
+    const checkedAt = new Date().toISOString();
+    const payload: UpdaterStatusPayload = isRepoUnreachableError(rawMsg)
       ? {
-          state: 'not-available',
+          state: 'repo-unreachable',
           currentVersion,
-          version: currentVersion,
-          webVersion: info.webVersion,
+          repoSlug: slug,
           releasesUrl,
-          message: `MY WORK đang ở bản tính năng mới nhất (${info.webVersion}).`,
+          checkedAt,
+          features: fallbackFeatures,
+          message: `Không thể đọc gói cập nhật từ GitHub (${slug || 'chưa cấu hình'}). Nguyên nhân thường gặp: kho GitHub đang ở chế độ Riêng tư (Private) hoặc chưa chạy xong bản phát hành ota-latest.`,
+        }
+      : isOfflineError(rawMsg)
+      ? {
+          state: 'offline',
+          currentVersion,
+          repoSlug: slug,
+          releasesUrl,
+          checkedAt,
+          message: 'Không có kết nối mạng tới GitHub. Sẽ tự động kiểm tra lại sau.',
         }
       : {
           state: 'error',
           kind: 'exe',
           currentVersion,
+          repoSlug: slug,
           releasesUrl,
-          message: formatFriendlyUpdaterError(rawMsg),
+          checkedAt,
+          message: 'Chưa thể kiểm tra bản nâng cấp lõi lúc này. Bạn có thể thử lại sau hoặc mở trang GitHub Releases.',
         };
     broadcast(payload);
     return payload;
@@ -290,21 +340,26 @@ export async function triggerCheckForUpdates(): Promise<UpdaterStatusPayload> {
   const currentVersion = app.getVersion();
   const releasesUrl = getGitHubReleasesUrl();
   const info = getCurrentOtaInfo();
+  const checkedAt = new Date().toISOString();
 
   if (isCheckingOrDownloadingOta) {
     return lastStatus;
   }
 
   if (!app.isPackaged) {
-    // In dev mode, still test-fetch ota-manifest cleanly for developer visibility without applying
     const devPayload: UpdaterStatusPayload = {
-      state: 'not-available',
+      state: 'up-to-date',
       currentVersion,
       currentWebVersion: info.webVersion,
-      currentBuildNumber: info.buildNumber,
+      currentCommitCount: info.commitCount,
+      currentCommitSha: info.commitSha,
       source: info.source,
       version: currentVersion,
       webVersion: info.webVersion,
+      commitCount: info.commitCount,
+      commitSha: info.commitSha,
+      features: info.features,
+      checkedAt,
       releasesUrl,
       repoSlug: info.repoSlug,
       message: `Đang chạy chế độ phát triển (dev). Cập nhật nóng OTA tự động kích hoạt trên bản cài đặt .exe.`,
@@ -318,50 +373,77 @@ export async function triggerCheckForUpdates(): Promise<UpdaterStatusPayload> {
     broadcast({
       state: 'checking',
       currentVersion,
+      features: info.features,
       releasesUrl,
-      message: 'Đang kiểm tra tính năng mới (OTA) từ GitHub...',
+      message: 'Đang kiểm tra tính năng mới từ GitHub (không dùng cache)...',
     });
 
-    // Tier 1: Fast OTA Hot-Update manifest check via Electron net.fetch (no CORS)
     const manifestResult = await fetchOtaManifest(info.repoSlug);
 
     if (manifestResult.status === 'ok') {
       const manifest = manifestResult.manifest;
 
-      // Case B: Newer core Electron installer required (appVersion < minAppVersion)
+      // Case B: Core Electron installer upgrade required (appVersion < minAppVersion)
       if (!semverGte(currentVersion, manifest.minAppVersion)) {
         pendingOtaManifest = null;
         broadcast({
           state: 'checking',
           kind: 'exe',
           currentVersion,
+          headline: manifest.headline,
+          features: manifest.features,
           releasesUrl,
           message: `Phát hiện bản cập nhật lõi mới (yêu cầu MY WORK v${manifest.minAppVersion}). Đang kiểm tra bộ cài...`,
         });
-        return await runCoreExeUpdateCheck();
+        return await runCoreExeUpdateCheck(manifest.features);
       }
 
-      // Case A: Compatible OTA feature bundle is newer than active build
-      if (manifest.buildNumber > info.buildNumber) {
-        pendingOtaManifest = manifest;
+      // Case A: Exact unified Git revision comparison (commitSha differs & commitCount/timestamp newer)
+      const hasUpdate = isManifestNewer(
+        {
+          commitCount: manifest.commitCount,
+          commitSha: manifest.commitSha,
+          commitTimestamp: manifest.commitTimestamp,
+        },
+        {
+          commitCount: info.commitCount,
+          commitSha: info.commitSha,
+          commitTimestamp: info.commitTimestamp,
+        }
+      );
 
-        // Already downloaded & staged earlier -> prompt immediately
-        if (info.stagedBuildNumber === manifest.buildNumber && info.stagedWebVersion) {
+      if (hasUpdate) {
+        pendingOtaManifest = manifest;
+        const autoEnabled = readPrefs().autoDownload;
+
+        // Already staged from an earlier check -> jump straight to ready / auto-apply
+        if (
+          info.stagedCommitCount === manifest.commitCount &&
+          info.stagedCommitSha === manifest.commitSha &&
+          info.stagedWebVersion
+        ) {
           const readyPayload: UpdaterStatusPayload = {
-            state: 'ota-ready',
+            state: 'ota-ready-auto-apply',
             kind: 'ota',
             currentVersion,
             version: manifest.appVersion,
             webVersion: info.stagedWebVersion,
-            buildNumber: manifest.buildNumber,
+            commitCount: manifest.commitCount,
             commitSha: manifest.commitSha,
+            commitTimestamp: manifest.commitTimestamp,
+            headline: info.stagedHeadline || manifest.headline,
+            features: info.stagedFeatures?.length ? info.stagedFeatures : manifest.features,
+            autoApplySeconds: autoEnabled ? AUTO_APPLY_COUNTDOWN_SECONDS : 0,
             sha256: info.stagedSha256 || manifest.sha256,
             sizeBytes: manifest.sizeBytes,
             releaseNotes: info.stagedChangelog || manifest.changelog,
             releaseDate: manifest.releasedAt,
             percent: 100,
+            checkedAt,
             releasesUrl,
-            message: `Đã tải xong tính năng mới ${info.stagedWebVersion}! Bấm "Áp dụng ngay" (2 giây, không cần cài lại).`,
+            message: autoEnabled
+              ? `Đã tải xong tính năng mới — Tự động áp dụng sau ${AUTO_APPLY_COUNTDOWN_SECONDS} giây...`
+              : `Đã tải xong tính năng mới ${info.stagedWebVersion}! Bấm "Áp dụng ngay" để kích hoạt.`,
           };
           broadcast(readyPayload);
           return readyPayload;
@@ -373,55 +455,92 @@ export async function triggerCheckForUpdates(): Promise<UpdaterStatusPayload> {
           currentVersion,
           version: manifest.appVersion,
           webVersion: manifest.webVersion,
-          buildNumber: manifest.buildNumber,
+          commitCount: manifest.commitCount,
           commitSha: manifest.commitSha,
+          commitTimestamp: manifest.commitTimestamp,
+          headline: manifest.headline,
+          features: manifest.features,
           sha256: manifest.sha256,
           sizeBytes: manifest.sizeBytes,
           releaseNotes: manifest.changelog,
           releaseDate: manifest.releasedAt,
+          checkedAt,
           releasesUrl,
           message: `Có tính năng mới ${manifest.webVersion} (không cần cài lại .exe).`,
         };
         broadcast(availablePayload);
 
-        if (readPrefs().autoDownload) {
-          return await runOtaDownload(manifest);
+        if (autoEnabled) {
+          return await runOtaDownload(manifest, true);
         }
         return availablePayload;
       }
 
-      // Case C: Feature bundle is up-to-date. Check if a newer .exe major/minor version exists.
+      // Case C: Feature bundle is identical or older than current.
+      // Check core installer only if manifest.appVersion is strictly higher than currentVersion.
       if (!semverGte(currentVersion, manifest.appVersion)) {
-        return await runCoreExeUpdateCheck();
+        return await runCoreExeUpdateCheck(manifest.features);
       }
 
       const upToDatePayload: UpdaterStatusPayload = {
-        state: 'not-available',
+        state: 'up-to-date',
         kind: 'ota',
         currentVersion,
         version: manifest.appVersion,
         webVersion: info.webVersion,
-        buildNumber: info.buildNumber,
-        commitSha: manifest.commitSha,
+        commitCount: info.commitCount,
+        commitSha: info.commitSha,
+        commitTimestamp: manifest.commitTimestamp,
+        headline: manifest.headline,
+        features: manifest.features.length ? manifest.features : info.features,
         releaseNotes: manifest.changelog,
         releaseDate: manifest.releasedAt,
+        checkedAt,
         releasesUrl,
-        message: `MY WORK đang ở bản tính năng mới nhất (${info.webVersion}).`,
+        message: `MY WORK đã cập nhật đầy đủ tính năng mới nhất (${info.webVersion}).`,
       };
       broadcast(upToDatePayload);
       return upToDatePayload;
     }
 
-    // No `ota-latest` tag published yet -> fallback cleanly to Tier 2 electron-updater without scary 404
-    if (manifestResult.status === 'not-found') {
-      return await runCoreExeUpdateCheck();
+    // Honest reporting — NEVER mask 404/401/403 of a Private repo as "up-to-date"
+    if (manifestResult.status === 'repo-unreachable') {
+      const unreachablePayload: UpdaterStatusPayload = {
+        state: 'repo-unreachable',
+        kind: 'ota',
+        currentVersion,
+        features: info.features,
+        repoSlug: info.repoSlug,
+        releasesUrl,
+        checkedAt,
+        message: manifestResult.message,
+      };
+      broadcast(unreachablePayload);
+      return unreachablePayload;
+    }
+
+    if (manifestResult.status === 'offline') {
+      const offlinePayload: UpdaterStatusPayload = {
+        state: 'offline',
+        kind: 'ota',
+        currentVersion,
+        features: info.features,
+        repoSlug: info.repoSlug,
+        releasesUrl,
+        checkedAt,
+        message: manifestResult.message,
+      };
+      broadcast(offlinePayload);
+      return offlinePayload;
     }
 
     const errPayload: UpdaterStatusPayload = {
       state: 'error',
       kind: 'ota',
       currentVersion,
+      features: info.features,
       releasesUrl,
+      checkedAt,
       message: manifestResult.message,
     };
     broadcast(errPayload);
@@ -445,8 +564,10 @@ export function setupAutoUpdater(getMainWindow: () => BrowserWindow | null): voi
     state: 'idle',
     currentVersion,
     currentWebVersion: info.webVersion,
-    currentBuildNumber: info.buildNumber,
+    currentCommitCount: info.commitCount,
+    currentCommitSha: info.commitSha,
     source: info.source,
+    features: info.features,
     releasesUrl,
     repoSlug: info.repoSlug,
   };
@@ -472,6 +593,8 @@ export function setupAutoUpdater(getMainWindow: () => BrowserWindow | null): voi
       version: updateInfo.version,
       releaseNotes: formatReleaseNotes(updateInfo.releaseNotes),
       releaseDate: updateInfo.releaseDate,
+      features: lastStatus.features,
+      checkedAt: new Date().toISOString(),
       releasesUrl,
       message: `Phát hiện phiên bản lõi mới v${updateInfo.version}.`,
     });
@@ -480,13 +603,16 @@ export function setupAutoUpdater(getMainWindow: () => BrowserWindow | null): voi
   autoUpdater.on('update-not-available', () => {
     const latestInfo = getCurrentOtaInfo();
     broadcast({
-      state: 'not-available',
+      state: 'up-to-date',
       currentVersion,
       version: currentVersion,
       webVersion: latestInfo.webVersion,
-      buildNumber: latestInfo.buildNumber,
+      commitCount: latestInfo.commitCount,
+      commitSha: latestInfo.commitSha,
+      features: latestInfo.features,
+      checkedAt: new Date().toISOString(),
       releasesUrl,
-      message: `MY WORK đang ở bản tính năng mới nhất (${latestInfo.webVersion}).`,
+      message: `MY WORK đã cập nhật đầy đủ tính năng mới nhất (${latestInfo.webVersion}).`,
     });
   });
 
@@ -498,6 +624,7 @@ export function setupAutoUpdater(getMainWindow: () => BrowserWindow | null): voi
       version: lastStatus.version,
       releaseNotes: lastStatus.releaseNotes,
       releaseDate: lastStatus.releaseDate,
+      features: lastStatus.features,
       percent: progress.percent,
       bytesPerSecond: progress.bytesPerSecond,
       transferred: progress.transferred,
@@ -515,7 +642,9 @@ export function setupAutoUpdater(getMainWindow: () => BrowserWindow | null): voi
       version: updateInfo.version,
       releaseNotes: formatReleaseNotes(updateInfo.releaseNotes),
       releaseDate: updateInfo.releaseDate,
+      features: lastStatus.features,
       percent: 100,
+      checkedAt: new Date().toISOString(),
       releasesUrl,
       message: `Đã tải xong bản lõi v${updateInfo.version}. Bấm để cập nhật im lặng & tự mở lại!`,
     });
@@ -523,22 +652,35 @@ export function setupAutoUpdater(getMainWindow: () => BrowserWindow | null): voi
 
   autoUpdater.on('error', (error: Error) => {
     const rawMsg = error?.message || '';
-    const latestInfo = getCurrentOtaInfo();
-    const payload: UpdaterStatusPayload = isNoReleaseFoundError(rawMsg)
+    const slug = getOtaRepoSlug();
+    const checkedAt = new Date().toISOString();
+    const payload: UpdaterStatusPayload = isRepoUnreachableError(rawMsg)
       ? {
-          state: 'not-available',
+          state: 'repo-unreachable',
+          kind: 'exe',
           currentVersion,
-          version: currentVersion,
-          webVersion: latestInfo.webVersion,
+          repoSlug: slug,
           releasesUrl,
-          message: `MY WORK đang ở bản tính năng mới nhất (${latestInfo.webVersion}).`,
+          checkedAt,
+          message: `Không thể đọc bản phát hành từ GitHub (${slug || 'chưa cấu hình'}). Nguyên nhân thường gặp: kho GitHub đang ở chế độ Riêng tư (Private) hoặc chưa có Release công khai.`,
+        }
+      : isOfflineError(rawMsg)
+      ? {
+          state: 'offline',
+          kind: 'exe',
+          currentVersion,
+          repoSlug: slug,
+          releasesUrl,
+          checkedAt,
+          message: 'Không có kết nối mạng tới GitHub. Sẽ tự động kiểm tra lại sau.',
         }
       : {
           state: 'error',
           kind: 'exe',
           currentVersion,
           releasesUrl,
-          message: formatFriendlyUpdaterError(rawMsg),
+          checkedAt,
+          message: 'Chưa thể kiểm tra bản cập nhật lúc này. Bạn có thể thử lại sau hoặc mở trang GitHub Releases.',
         };
     broadcast(payload);
   });
@@ -552,7 +694,7 @@ export function setupAutoUpdater(getMainWindow: () => BrowserWindow | null): voi
   ipcMain.handle('updater:download', async () => {
     if (!app.isPackaged) return;
     if (pendingOtaManifest && lastStatus.kind === 'ota') {
-      await runOtaDownload(pendingOtaManifest);
+      await runOtaDownload(pendingOtaManifest, readPrefs().autoDownload);
       return;
     }
     await autoUpdater.downloadUpdate();
@@ -567,7 +709,21 @@ export function setupAutoUpdater(getMainWindow: () => BrowserWindow | null): voi
 
   ipcMain.handle('updater:confirm-boot-healthy', () => {
     const res = confirmBootHealthy();
-    if (lastStatus.state !== 'ota-ready' && lastStatus.state !== 'ota-downloading') {
+    if (res.justUpdatedInfo) {
+      lastStatus = withCurrentMeta({
+        state: 'up-to-date',
+        kind: 'ota',
+        currentVersion: app.getVersion(),
+        version: app.getVersion(),
+        webVersion: res.webVersion,
+        commitCount: res.commitCount,
+        commitSha: res.commitSha,
+        features: res.features,
+        justUpdatedInfo: res.justUpdatedInfo,
+        checkedAt: new Date().toISOString(),
+        message: `MY WORK đã tự động cập nhật lên ${res.webVersion}!`,
+      });
+    } else if (lastStatus.state !== 'ota-ready-auto-apply' && lastStatus.state !== 'ota-downloading') {
       lastStatus = withCurrentMeta(lastStatus);
     }
     return res;
@@ -575,7 +731,6 @@ export function setupAutoUpdater(getMainWindow: () => BrowserWindow | null): voi
 
   ipcMain.handle('updater:quit-and-install', () => {
     if (!app.isPackaged) return;
-    // Silent in-place update: isSilent = true, isForceRunAfter = true
     autoUpdater.quitAndInstall(true, true);
   });
 
@@ -587,7 +742,7 @@ export function setupAutoUpdater(getMainWindow: () => BrowserWindow | null): voi
     return next.autoDownload;
   });
 
-  // Automatic check 4 seconds after boot (packaged builds only) + every 30 minutes
+  // Automatic check 3 seconds after boot (packaged builds only) + every 15 minutes
   if (app.isPackaged) {
     initialTimer = setTimeout(() => {
       void triggerCheckForUpdates();
@@ -597,7 +752,7 @@ export function setupAutoUpdater(getMainWindow: () => BrowserWindow | null): voi
     if (periodicTimer) clearInterval(periodicTimer);
     periodicTimer = setInterval(() => {
       void triggerCheckForUpdates();
-    }, THIRTY_MINUTES_MS);
+    }, FIFTEEN_MINUTES_MS);
     periodicTimer.unref?.();
   }
 }

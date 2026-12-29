@@ -2,25 +2,49 @@ export type UpdaterStatusState =
   | 'idle'
   | 'checking'
   | 'available'
+  | 'up-to-date'
   | 'not-available'
   | 'downloading'
   | 'downloaded'
   | 'ota-available'
   | 'ota-downloading'
-  | 'ota-ready'
+  | 'ota-ready-auto-apply'
+  | 'repo-unreachable'
+  | 'offline'
   | 'rolled-back'
   | 'error';
 
+export interface OtaFeatureItem {
+  sha: string;
+  date: string;
+  title: string;
+  category?: string;
+}
+
+export interface JustUpdatedInfo {
+  webVersion: string;
+  headline: string;
+  commitCount: number;
+  commitSha: string;
+  features: OtaFeatureItem[];
+}
+
 export interface OtaInfo {
   appVersion: string;
-  buildNumber: number;
+  commitCount: number;
+  commitSha: string;
+  commitTimestamp: number;
   webVersion: string;
+  features: OtaFeatureItem[];
   source: 'ota' | 'bundled';
   repoSlug: string;
   pendingConfirm: boolean;
-  stagedBuildNumber?: number;
+  stagedCommitCount?: number;
+  stagedCommitSha?: string;
   stagedWebVersion?: string;
+  stagedHeadline?: string;
   stagedChangelog?: string;
+  stagedFeatures?: OtaFeatureItem[];
   stagedSha256?: string;
 }
 
@@ -29,12 +53,18 @@ export interface UpdaterStatusPayload {
   kind?: 'ota' | 'exe';
   currentVersion: string;
   currentWebVersion?: string;
-  currentBuildNumber?: number;
+  currentCommitCount?: number;
+  currentCommitSha?: string;
   source?: 'ota' | 'bundled';
   version?: string;
   webVersion?: string;
-  buildNumber?: number;
+  commitCount?: number;
   commitSha?: string;
+  commitTimestamp?: number;
+  headline?: string;
+  features?: OtaFeatureItem[];
+  autoApplySeconds?: number;
+  checkedAt?: string;
   sha256?: string;
   sizeBytes?: number;
   releaseNotes?: string;
@@ -46,6 +76,7 @@ export interface UpdaterStatusPayload {
   message?: string;
   releasesUrl?: string;
   repoSlug?: string;
+  justUpdatedInfo?: JustUpdatedInfo;
 }
 
 export interface ElectronAuthAccount {
@@ -138,8 +169,22 @@ export interface ElectronAPI {
     getOtaInfo: () => Promise<OtaInfo>;
     checkForUpdates: () => Promise<UpdaterStatusPayload>;
     downloadUpdate: () => Promise<void>;
-    applyOtaNow: () => Promise<{ ok: boolean; error?: string; webVersion?: string; buildNumber?: number }>;
-    confirmBootHealthy: () => Promise<{ ok: boolean; source: 'ota' | 'bundled'; webVersion: string; buildNumber: number }>;
+    applyOtaNow: () => Promise<{
+      ok: boolean;
+      error?: string;
+      webVersion?: string;
+      commitCount?: number;
+      commitSha?: string;
+    }>;
+    confirmBootHealthy: () => Promise<{
+      ok: boolean;
+      source: 'ota' | 'bundled';
+      webVersion: string;
+      commitCount: number;
+      commitSha: string;
+      features: OtaFeatureItem[];
+      justUpdatedInfo?: JustUpdatedInfo;
+    }>;
     quitAndInstall: () => Promise<void>;
     setAutoDownload: (enabled: boolean) => Promise<boolean>;
     getAutoDownload: () => Promise<boolean>;

@@ -50,7 +50,7 @@ import { UpdateToast } from './components/UpdateToast';
 import { GoogleAuthWaitingModal, GooglePrivacyModal } from './components/GoogleAuthModals';
 import { GoogleOAuthSettingsModal } from './components/GoogleOAuthSettingsModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { UpdaterStatusPayload } from './electron';
+import { JustUpdatedInfo, UpdaterStatusPayload } from './electron';
 
 const GUEST_USER: User = {
   id: 'guest',
@@ -125,6 +125,9 @@ function MyWorkApp() {
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [dismissedUpdateToast, setDismissedUpdateToast] = useState(false);
   const [isApplyingOta, setIsApplyingOta] = useState(false);
+  const [autoApplyCountdown, setAutoApplyCountdown] = useState<number | null>(null);
+  const [autoApplyDeferred, setAutoApplyDeferred] = useState(false);
+  const [justUpdatedInfo, setJustUpdatedInfo] = useState<JustUpdatedInfo | null>(null);
   const [updaterStatus, setUpdaterStatus] = useState<UpdaterStatusPayload>({
     state: 'idle',
     currentVersion: '1.0.0',
@@ -175,9 +178,14 @@ function MyWorkApp() {
             setUpdaterStatus((prev) => ({
               ...prev,
               currentWebVersion: res.webVersion,
-              currentBuildNumber: res.buildNumber,
+              currentCommitCount: res.commitCount,
+              currentCommitSha: res.commitSha,
+              features: res.features?.length ? res.features : prev.features,
               source: res.source,
             }));
+            if (res.justUpdatedInfo) {
+              setJustUpdatedInfo(res.justUpdatedInfo);
+            }
           }
         })
         .catch(() => {});
@@ -191,7 +199,9 @@ function MyWorkApp() {
             ...prev,
             currentVersion: info.appVersion || prev.currentVersion,
             currentWebVersion: info.webVersion,
-            currentBuildNumber: info.buildNumber,
+            currentCommitCount: info.commitCount,
+            currentCommitSha: info.commitSha,
+            features: info.features?.length ? info.features : prev.features,
             source: info.source,
             repoSlug: info.repoSlug,
           }));
@@ -204,15 +214,26 @@ function MyWorkApp() {
     });
     const unsubUpdater = api.updater.onStatus((payload) => {
       setUpdaterStatus((prev) => ({ ...prev, ...payload }));
-      if (
+      if (payload.state === 'ota-ready-auto-apply') {
+        setJustUpdatedInfo(null);
+        setDismissedUpdateToast(false);
+        if (payload.autoApplySeconds && payload.autoApplySeconds > 0) {
+          setAutoApplyDeferred(false);
+          setAutoApplyCountdown(payload.autoApplySeconds);
+        } else {
+          setAutoApplyCountdown(null);
+        }
+      } else if (
         payload.state === 'available' ||
         payload.state === 'downloaded' ||
-        payload.state === 'ota-available' ||
-        payload.state === 'ota-ready'
+        payload.state === 'ota-available'
       ) {
+        setJustUpdatedInfo(null);
         setDismissedUpdateToast(false);
+        setAutoApplyCountdown(null);
       }
       if (payload.state === 'rolled-back' && payload.message) {
+        setAutoApplyCountdown(null);
         notify(payload.message, 'info');
       }
     });
@@ -596,6 +617,8 @@ function MyWorkApp() {
   const handleApplyOtaNow = useCallback(async () => {
     const api = window.electronAPI;
     if (!api?.updater?.applyOtaNow || isApplyingOta) return;
+    setAutoApplyCountdown(null);
+    setAutoApplyDeferred(true);
     setIsApplyingOta(true);
     try {
       const res = await api.updater.applyOtaNow();
@@ -608,6 +631,38 @@ function MyWorkApp() {
       setIsApplyingOta(false);
     }
   }, [isApplyingOta, notify]);
+
+  const handleDeferAutoApply = useCallback(() => {
+    setAutoApplyDeferred(true);
+    setAutoApplyCountdown(null);
+    setDismissedUpdateToast(true);
+  }, []);
+
+  // Live 4s -> 0s countdown auto-apply for ready OTA bundles
+  useEffect(() => {
+    if (
+      updaterStatus.state !== 'ota-ready-auto-apply' ||
+      autoApplyCountdown === null ||
+      autoApplyDeferred ||
+      isApplyingOta
+    ) {
+      return;
+    }
+    if (autoApplyCountdown <= 0) {
+      void handleApplyOtaNow();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setAutoApplyCountdown((prev) => (prev !== null ? Math.max(0, prev - 1) : null));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [
+    updaterStatus.state,
+    autoApplyCountdown,
+    autoApplyDeferred,
+    isApplyingOta,
+    handleApplyOtaNow,
+  ]);
 
   const handleInstallUpdate = useCallback(async () => {
     const api = window.electronAPI;
@@ -631,10 +686,12 @@ function MyWorkApp() {
     updaterStatus.state === 'available' ||
     updaterStatus.state === 'downloaded' ||
     updaterStatus.state === 'ota-available' ||
-    updaterStatus.state === 'ota-ready';
+    updaterStatus.state === 'ota-ready-auto-apply';
 
   const hasFeatureUpdate =
-    updaterStatus.state === 'ota-available' || updaterStatus.state === 'ota-ready';
+    updaterStatus.state === 'ota-available' || updaterStatus.state === 'ota-ready-auto-apply';
+
+  const isRepoUnreachable = updaterStatus.state === 'repo-unreachable';
 
   return (
     <div
@@ -765,11 +822,15 @@ function MyWorkApp() {
                 ? `Có tính năng mới ${updaterStatus.webVersion || ''}`
                 : hasPendingUpdate
                 ? `Có bản cập nhật mới v${updaterStatus.version || ''}`
+                : isRepoUnreachable
+                ? 'Chưa đọc được gói cập nhật từ GitHub (kho có thể đang Private)'
                 : `Phiên bản ${updaterStatus.currentWebVersion || `v${updaterStatus.currentVersion}`} — Kiểm tra cập nhật`
             }
             className={`relative inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
               hasPendingUpdate
                 ? 'bg-red-50 border-red-200 text-[#C1272D] hover:bg-red-100'
+                : isRepoUnreachable
+                ? 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
                 : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
             }`}
           >
@@ -795,6 +856,12 @@ function MyWorkApp() {
                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#C1272D] opacity-75" />
                 <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#C1272D]" />
               </span>
+            )}
+            {!hasPendingUpdate && isRepoUnreachable && (
+              <span
+                aria-hidden="true"
+                className="absolute -top-1 -right-1 inline-flex rounded-full h-2.5 w-2.5 bg-amber-500 ring-2 ring-white"
+              />
             )}
           </button>
 
@@ -1031,18 +1098,25 @@ function MyWorkApp() {
           })}
         </AnimatePresence>
       </div>
-      {/* Floating Update Available Toast (bottom-right) */}
+      {/* Floating Update Available / Post-Update Toast (bottom-right) */}
       <AnimatePresence>
-        {isElectron && hasPendingUpdate && !showUpdateModal && !dismissedUpdateToast && (
-          <UpdateToast
-            status={updaterStatus}
-            isApplying={isApplyingOta}
-            onDismiss={() => setDismissedUpdateToast(true)}
-            onApplyOta={() => void handleApplyOtaNow()}
-            onOpenModal={handleOpenUpdateModal}
-            onInstallExe={() => void handleInstallUpdate()}
-          />
-        )}
+        {isElectron &&
+          !showUpdateModal &&
+          ((Boolean(justUpdatedInfo) && !hasPendingUpdate) ||
+            (hasPendingUpdate && !dismissedUpdateToast)) && (
+            <UpdateToast
+              status={updaterStatus}
+              isApplying={isApplyingOta}
+              autoApplyCountdown={autoApplyDeferred ? null : autoApplyCountdown}
+              justUpdatedInfo={hasPendingUpdate ? null : justUpdatedInfo}
+              onDismiss={() => setDismissedUpdateToast(true)}
+              onDeferAutoApply={handleDeferAutoApply}
+              onApplyOta={() => void handleApplyOtaNow()}
+              onOpenModal={handleOpenUpdateModal}
+              onInstallExe={() => void handleInstallUpdate()}
+              onDismissJustUpdated={() => setJustUpdatedInfo(null)}
+            />
+          )}
       </AnimatePresence>
 
       {/* Auto-Update Modal */}
@@ -1052,10 +1126,13 @@ function MyWorkApp() {
             status={updaterStatus}
             isElectron={isElectron}
             isApplyingOta={isApplyingOta}
+            autoApplyCountdown={autoApplyDeferred ? null : autoApplyCountdown}
+            justUpdatedInfo={justUpdatedInfo}
             onClose={() => setShowUpdateModal(false)}
             onCheck={handleCheckUpdates}
             onDownload={handleDownloadUpdate}
             onApplyOta={() => void handleApplyOtaNow()}
+            onDeferAutoApply={handleDeferAutoApply}
             onInstall={handleInstallUpdate}
           />
         )}

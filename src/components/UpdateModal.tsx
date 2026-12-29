@@ -7,6 +7,8 @@ import {
   ExternalLink,
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
+  WifiOff,
   RotateCcw,
   Loader2,
   Laptop,
@@ -14,27 +16,32 @@ import {
   ShieldCheck,
   Sparkles,
   Zap,
+  Clock,
 } from 'lucide-react';
-import { UpdaterStatusPayload } from '../electron';
+import { JustUpdatedInfo, OtaFeatureItem, UpdaterStatusPayload } from '../electron';
 
 interface UpdateModalProps {
   status: UpdaterStatusPayload;
   isElectron: boolean;
   isApplyingOta: boolean;
+  autoApplyCountdown: number | null;
+  justUpdatedInfo?: JustUpdatedInfo | null;
   onClose: () => void;
   onCheck: () => void;
   onDownload: () => void;
   onApplyOta: () => void;
+  onDeferAutoApply: () => void;
   onInstall: () => void;
 }
 
 interface WebManifestPreview {
   appVersion: string;
   webVersion: string;
-  buildNumber: number;
-  changelog: string;
+  commitCount: number;
+  commitSha: string;
+  headline: string;
+  features: OtaFeatureItem[];
   releasedAt: string;
-  sha256?: string;
 }
 
 function formatBytesMB(bytes?: number): string {
@@ -42,14 +49,51 @@ function formatBytesMB(bytes?: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function formatCheckedAt(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} ${pad(
+    d.getDate()
+  )}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
+}
+
+function formatFeatureDate(raw?: string): string {
+  if (!raw) return '';
+  const d = new Date(raw);
+  if (!Number.isNaN(d.getTime())) {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}`;
+  }
+  return raw.slice(0, 10);
+}
+
+function getCategoryBadgeClass(category?: string): string {
+  const c = (category || '').toLowerCase();
+  if (c.includes('tính năng')) {
+    return 'bg-emerald-50 text-emerald-800 border-emerald-200';
+  }
+  if (c.includes('sửa lỗi')) {
+    return 'bg-amber-50 text-amber-800 border-amber-200';
+  }
+  if (c.includes('giao diện')) {
+    return 'bg-indigo-50 text-indigo-800 border-indigo-200';
+  }
+  return 'bg-blue-50 text-blue-800 border-blue-200';
+}
+
 export const UpdateModal: React.FC<UpdateModalProps> = ({
   status,
   isElectron,
   isApplyingOta,
+  autoApplyCountdown,
+  justUpdatedInfo,
   onClose,
   onCheck,
   onDownload,
   onApplyOta,
+  onDeferAutoApply,
   onInstall,
 }) => {
   const isDesktop =
@@ -66,33 +110,37 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     void window.electronAPI.window.getShortcutEnabled().then(setShortcutEnabled).catch(() => {});
   }, [isDesktop]);
 
-  // Web fallback: check public ota-manifest.json if repo slug is configured
+  // Web fallback: check public ota-manifest.json if available
   useEffect(() => {
     if (isDesktop) return;
-    const repoSlug = (status.repoSlug || 'giaitri849/MY-WORK').trim();
+    const repoSlug = (status.repoSlug || 'ckhechag/MY-WORK').trim();
     if (!repoSlug || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repoSlug)) return;
 
     let cancelled = false;
     setWebChecking(true);
-    fetch(`https://github.com/${repoSlug}/releases/download/ota-latest/ota-manifest.json?t=${Date.now()}`, {
-      method: 'GET',
-      cache: 'no-store',
-    })
+    fetch(
+      `https://github.com/${repoSlug}/releases/download/ota-latest/ota-manifest.json?t=${Date.now()}`,
+      {
+        method: 'GET',
+        cache: 'no-store',
+      }
+    )
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!cancelled && data && typeof data.webVersion === 'string') {
           setWebManifest({
             appVersion: String(data.appVersion || '1.0.0'),
             webVersion: String(data.webVersion),
-            buildNumber: Number(data.buildNumber || 0),
-            changelog: typeof data.changelog === 'string' ? data.changelog : '',
+            commitCount: Number(data.commitCount || 0),
+            commitSha: typeof data.commitSha === 'string' ? data.commitSha : '',
+            headline: typeof data.headline === 'string' ? data.headline : '',
+            features: Array.isArray(data.features) ? data.features.slice(0, 8) : [],
             releasedAt: typeof data.releasedAt === 'string' ? data.releasedAt : '',
-            sha256: typeof data.sha256 === 'string' ? data.sha256 : undefined,
           });
         }
       })
       .catch(() => {
-        // GitHub CORS or offline in browser — silently ignore
+        // GitHub CORS, Private repo, or offline in browser
       })
       .finally(() => {
         if (!cancelled) setWebChecking(false);
@@ -128,16 +176,42 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   const isOtaDownloading = status.state === 'ota-downloading';
   const isExeDownloading = status.state === 'downloading';
   const isDownloadingAny = isOtaDownloading || isExeDownloading;
-  const isOtaReady = status.state === 'ota-ready';
+  const isOtaReady = status.state === 'ota-ready-auto-apply';
   const isOtaAvailable = status.state === 'ota-available';
   const isExeAvailable = status.state === 'available';
   const isExeDownloaded = status.state === 'downloaded';
+  const isUpToDate = status.state === 'up-to-date' || status.state === 'not-available';
+  const isRepoUnreachable = status.state === 'repo-unreachable';
+  const isOffline = status.state === 'offline';
+
+  const hasCountdown = isOtaReady && autoApplyCountdown !== null && autoApplyCountdown > 0;
+  const totalCountdownSeconds = Math.max(1, status.autoApplySeconds || 4);
+  const countdownPct = hasCountdown
+    ? Math.max(0, Math.min(100, (autoApplyCountdown / totalCountdownSeconds) * 100))
+    : 0;
 
   const currentOtaLabel =
-    status.currentWebVersion ||
-    (status.currentBuildNumber
-      ? `${status.currentVersion} (Bản cập nhật #${status.currentBuildNumber})`
-      : `${status.currentVersion || '1.0.0'} (Gốc)`);
+    status.currentCommitCount && status.currentCommitSha
+      ? `Rev #${status.currentCommitCount} (${status.currentCommitSha})`
+      : status.currentWebVersion || `v${status.currentVersion || '1.0.0'} (Gốc)`;
+
+  const displayedFeatures: OtaFeatureItem[] =
+    (isOtaAvailable || isOtaDownloading || isOtaReady) && status.features?.length
+      ? status.features
+      : justUpdatedInfo?.features?.length
+      ? justUpdatedInfo.features
+      : status.features?.length
+      ? status.features
+      : [];
+
+  const featureSectionTitle =
+    isOtaAvailable || isOtaDownloading || isOtaReady
+      ? 'Danh sách tính năng mới sắp cập nhật'
+      : justUpdatedInfo?.features?.length
+      ? 'Tính năng mới vừa cập nhật'
+      : 'Các tính năng mới nhất đang có trên bản này';
+
+  const checkedTimeLabel = formatCheckedAt(status.checkedAt);
 
   return (
     <motion.div
@@ -151,17 +225,19 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
         animate={{ scale: 1, opacity: 1 }}
         exit={{ scale: 0.96, opacity: 0 }}
         transition={{ duration: 0.16 }}
-        className="bg-white rounded-2xl max-w-lg w-full border border-slate-200 shadow-xl overflow-hidden"
+        className="bg-white rounded-2xl max-w-xl w-full max-h-[90vh] flex flex-col border border-slate-200 shadow-xl overflow-hidden"
       >
         {/* Header */}
-        <div className="px-6 py-4 bg-slate-900 text-white flex items-center justify-between">
+        <div className="px-6 py-4 bg-slate-900 text-white flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2.5">
             <Laptop className="w-5 h-5 text-red-400" />
             <div>
               <h2 className="text-base font-bold leading-tight">Cập nhật phần mềm MY WORK</h2>
               <p className="text-[11px] text-slate-300 mt-0.5 tabular-nums">
                 {isDesktop
-                  ? `Bản Desktop .exe v${status.currentVersion || '1.0.0'} · ${status.source === 'ota' ? 'Tính năng OTA nóng' : 'Bản gốc'}`
+                  ? `Bản Desktop .exe v${status.currentVersion || '1.0.0'} · ${
+                      status.source === 'ota' ? 'Đang chạy gói OTA nóng' : 'Bản gốc'
+                    }`
                   : `Phiên bản đang xem: v${status.currentVersion || '1.0.0'}`}
               </p>
             </div>
@@ -176,7 +252,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
           </button>
         </div>
 
-        <div className="p-6 space-y-5 text-sm">
+        <div className="p-6 space-y-4 text-sm overflow-y-auto custom-scrollbar">
           {/* Web Mode Notice */}
           {!isDesktop ? (
             <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
@@ -187,7 +263,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                     Bạn đang mở MY WORK trên trình duyệt web
                   </p>
                   <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                    Cơ chế tự động cập nhật nóng (OTA) và cập nhật lõi im lặng hoạt động trực tiếp trên phần mềm Windows (<strong>.exe</strong>). Cài đặt bản Desktop để dùng Pop-up, Ghim nổi, phím tắt <kbd className="px-1.5 py-0.5 bg-white border border-slate-300 rounded text-[11px] font-mono">Ctrl+Shift+M</kbd> và tự cập nhật tính năng trong 2 giây.
+                    Cơ chế tự động cập nhật nóng (OTA) và cập nhật lõi im lặng hoạt động trực tiếp trên phần mềm Windows (<strong>.exe</strong>). Cài đặt bản Desktop để dùng Pop-up, Ghim nổi, phím tắt{' '}
+                    <kbd className="px-1.5 py-0.5 bg-white border border-slate-300 rounded text-[11px] font-mono">
+                      Ctrl+Shift+M
+                    </kbd>{' '}
+                    và tự động cập nhật tính năng mà không cần cài lại.
                   </p>
                 </div>
               </div>
@@ -195,12 +275,12 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               {webChecking && (
                 <div className="flex items-center gap-2 text-xs text-slate-500">
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  Đang kiểm tra thông tin bản phát hành mới nhất từ GitHub...
+                  Đang kiểm tra bản phát hành mới nhất từ GitHub...
                 </div>
               )}
 
               {webManifest && (
-                <div className="p-3 rounded-xl bg-white border border-emerald-200 space-y-1.5 text-xs">
+                <div className="p-3 rounded-xl bg-white border border-emerald-200 space-y-2 text-xs">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-bold text-emerald-800 inline-flex items-center gap-1.5">
                       <Sparkles className="w-3.5 h-3.5" />
@@ -212,10 +292,21 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                       </span>
                     )}
                   </div>
-                  {webManifest.changelog && (
-                    <p className="text-slate-600 whitespace-pre-wrap leading-relaxed line-clamp-3">
-                      {webManifest.changelog}
-                    </p>
+                  {webManifest.features.length > 0 && (
+                    <ul className="space-y-1.5">
+                      {webManifest.features.slice(0, 5).map((feat, idx) => (
+                        <li key={`${feat.sha}-${idx}`} className="flex items-start gap-2 text-slate-700">
+                          <span
+                            className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold shrink-0 ${getCategoryBadgeClass(
+                              feat.category
+                            )}`}
+                          >
+                            {feat.category || 'Cải thiện'}
+                          </span>
+                          <span className="leading-snug">{feat.title}</span>
+                        </li>
+                      ))}
+                    </ul>
                   )}
                 </div>
               )}
@@ -233,7 +324,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
             </div>
           ) : (
             <>
-              {/* Dual Version Cards: Core EXE + OTA Feature Bundle */}
+              {/* Dual Version Cards: Core EXE + OTA Feature Revision */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
                   <p className="text-[11px] text-slate-500 font-medium">Phiên bản phần mềm (.exe)</p>
@@ -251,7 +342,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   <p className="text-[11px] text-slate-500 font-medium">
                     Phiên bản tính năng (OTA)
                   </p>
-                  <p className="text-sm font-bold text-slate-900 tabular-nums mt-1 leading-snug">
+                  <p className="text-sm font-bold text-slate-900 tabular-nums mt-1 leading-snug font-mono">
                     {currentOtaLabel}
                   </p>
                 </div>
@@ -265,24 +356,70 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 </div>
               )}
 
-              {status.state === 'not-available' && (
+              {isUpToDate && (
                 <div className="flex items-start gap-2.5 p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-medium leading-relaxed">
                   <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700" />
-                  <div className="space-y-1.5">
+                  <div className="space-y-1 flex-1 min-w-0">
                     <p>
                       {status.message ||
-                        `MY WORK đang ở bản tính năng mới nhất (${currentOtaLabel}).`}
+                        `MY WORK đã cập nhật đầy đủ tính năng mới nhất (${currentOtaLabel}).`}
+                    </p>
+                    <div className="flex items-center flex-wrap gap-x-3 gap-y-1 text-[11px] text-emerald-800/90">
+                      {checkedTimeLabel && (
+                        <span className="inline-flex items-center gap-1 tabular-nums">
+                          <Clock className="w-3 h-3" />
+                          Kiểm tra lúc {checkedTimeLabel}
+                        </span>
+                      )}
+                      <a
+                        href={releasesUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 font-semibold text-emerald-800 hover:underline"
+                      >
+                        Mở trang GitHub Releases
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {isRepoUnreachable && (
+                <div className="flex items-start gap-2.5 p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs leading-relaxed">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+                  <div className="space-y-1.5 min-w-0">
+                    <p className="font-bold">Chưa đọc được gói cập nhật từ GitHub</p>
+                    <p>
+                      {status.message ||
+                        `Không thể truy cập bản phát hành ota-latest trên kho ${
+                          status.repoSlug || 'GitHub'
+                        } (có thể do kho đang Private hoặc chưa xuất bản release).`}
+                    </p>
+                    <p className="text-[11px] text-amber-900/90 bg-amber-100/70 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                      Cách khắc phục nhanh: chuyển kho GitHub sang <strong>Public</strong> hoặc cấu hình Secret{' '}
+                      <code className="font-mono font-semibold">OTA_RELEASE_REPO</code> trỏ tới kho phát hành công khai.
                     </p>
                     <a
                       href={releasesUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 font-semibold text-emerald-800 hover:underline"
+                      className="inline-flex items-center gap-1 font-semibold text-amber-900 hover:underline"
                     >
                       Mở trang GitHub Releases
                       <ExternalLink className="w-3 h-3" />
                     </a>
                   </div>
+                </div>
+              )}
+
+              {isOffline && (
+                <div className="flex items-start gap-2.5 p-3.5 rounded-xl bg-slate-100 border border-slate-300 text-slate-800 text-xs font-medium leading-relaxed">
+                  <WifiOff className="w-4 h-4 shrink-0 mt-0.5 text-slate-600" />
+                  <p>
+                    {status.message ||
+                      'Không có kết nối mạng tới GitHub. Ứng dụng sẽ tự động kiểm tra lại sau 15 phút.'}
+                  </p>
                 </div>
               )}
 
@@ -294,14 +431,18 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               )}
 
               {isOtaAvailable && (
-                <div className="flex items-start gap-2.5 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-medium">
+                <div className="flex items-start gap-2.5 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 text-xs font-medium">
                   <Sparkles className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
                   <div>
                     <p className="font-bold">
-                      Có tính năng mới {status.webVersion || `v${status.version}`}!
+                      Có tính năng mới{' '}
+                      {status.commitCount && status.commitSha
+                        ? `Rev #${status.commitCount} (${status.commitSha})`
+                        : status.webVersion || `v${status.version}`}
+                      !
                     </p>
                     <p className="text-[11px] opacity-85 mt-0.5">
-                      Cập nhật nóng OTA ({formatBytesMB(status.sizeBytes)}) — không cần cài lại .exe.
+                      Cập nhật nóng OTA ({formatBytesMB(status.sizeBytes)}) — không cần tải hay cài lại .exe.
                     </p>
                   </div>
                 </div>
@@ -326,7 +467,9 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   <div className="flex items-center justify-between text-xs font-semibold text-blue-900">
                     <span>
                       {isOtaDownloading
-                        ? `Đang tải ngầm tính năng mới ${status.webVersion || ''}...`
+                        ? `Đang tải ngầm tính năng mới ${
+                            status.commitCount ? `Rev #${status.commitCount}` : ''
+                          }...`
                         : `Đang tải bản cập nhật lõi v${status.version}...`}
                     </span>
                     <span className="tabular-nums">{percent}%</span>
@@ -347,13 +490,41 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               )}
 
               {isOtaReady && (
-                <div className="flex items-start gap-2.5 p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-medium leading-relaxed">
-                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700" />
-                  <span>
-                    Đã tải &amp; xác thực xong tính năng mới{' '}
-                    <strong>{status.webVersion || `v${status.version}`}</strong>. Nhấn{' '}
-                    <strong>Áp dụng ngay</strong> để nạp trong ~2 giây (không cần cài lại .exe, giữ nguyên tài khoản Google và mọi dữ liệu).
-                  </span>
+                <div className="space-y-2.5 p-3.5 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-950 text-xs leading-relaxed">
+                  <div className="flex items-start gap-2.5">
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700" />
+                    <div className="flex-1 min-w-0">
+                      <p className="font-bold">
+                        {hasCountdown
+                          ? `Đã tải xong — Tự động áp dụng sau ${autoApplyCountdown} giây...`
+                          : `Đã tải & xác thực xong tính năng mới ${
+                              status.webVersion || `v${status.version}`
+                            }!`}
+                      </p>
+                      <p className="text-[11px] text-emerald-900/85 mt-0.5">
+                        Nạp trực tiếp trong ~2 giây (không cần cài lại .exe, giữ nguyên tài khoản Google và mọi dữ liệu).
+                      </p>
+                    </div>
+                  </div>
+                  {hasCountdown && (
+                    <div className="space-y-1.5">
+                      <div className="h-2 bg-emerald-100 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-emerald-600 rounded-full transition-all duration-1000 ease-linear"
+                          style={{ width: `${countdownPct}%` }}
+                        />
+                      </div>
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={onDeferAutoApply}
+                          className="px-2.5 py-1 rounded-lg bg-white border border-emerald-300 text-emerald-900 text-[11px] font-semibold hover:bg-emerald-100"
+                        >
+                          Hoãn
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -385,6 +556,54 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 </div>
               )}
 
+              {/* Always-visible Feature List */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-bold text-slate-700 uppercase tracking-wider">
+                    {featureSectionTitle}
+                  </h3>
+                  {displayedFeatures.length > 0 && (
+                    <span className="text-[11px] text-slate-500 tabular-nums">
+                      {displayedFeatures.length} mục
+                    </span>
+                  )}
+                </div>
+
+                {displayedFeatures.length > 0 ? (
+                  <div className="max-h-48 overflow-y-auto rounded-xl bg-slate-50 border border-slate-200 divide-y divide-slate-200/70 custom-scrollbar">
+                    {displayedFeatures.map((feat, idx) => (
+                      <div key={`${feat.sha || 'item'}-${idx}`} className="px-3 py-2.5 flex items-start gap-2.5 text-xs">
+                        <span
+                          className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold shrink-0 mt-0.5 whitespace-nowrap ${getCategoryBadgeClass(
+                            feat.category
+                          )}`}
+                        >
+                          {feat.category || 'Cải thiện'}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-slate-800 font-medium leading-snug">{feat.title}</p>
+                          {(feat.date || feat.sha) && (
+                            <p className="text-[10px] text-slate-500 mt-0.5 flex items-center gap-2 font-mono tabular-nums">
+                              {feat.date && <span>{formatFeatureDate(feat.date)}</span>}
+                              {feat.sha && <span>#{feat.sha}</span>}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : status.releaseNotes ? (
+                  <div className="max-h-40 overflow-y-auto p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 whitespace-pre-wrap leading-relaxed custom-scrollbar">
+                    {status.releaseNotes}
+                  </div>
+                ) : (
+                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-500">
+                    Chưa có danh sách thay đổi chi tiết trên bản này. Nhấn{' '}
+                    <strong className="text-slate-700">Kiểm tra cập nhật ngay</strong> để tải danh sách tính năng mới nhất từ GitHub.
+                  </div>
+                )}
+              </div>
+
               {/* SHA-256 Integrity Verification Badge */}
               {status.sha256 && (
                 <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-600">
@@ -396,23 +615,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 </div>
               )}
 
-              {/* Release Notes / Changelog */}
-              {status.releaseNotes && (
-                <div>
-                  <h3 className="text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
-                    Nội dung nâng cấp (Changelog)
-                  </h3>
-                  <div className="max-h-40 overflow-y-auto p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 whitespace-pre-wrap leading-relaxed custom-scrollbar">
-                    {status.releaseNotes}
-                  </div>
-                </div>
-              )}
-
               {/* Desktop Preferences */}
               <div className="pt-3 border-t border-slate-100 space-y-2.5">
                 <label className="flex items-center justify-between gap-3 text-xs text-slate-700 cursor-pointer select-none">
                   <span className="font-medium">
-                    Tự động tải ngầm tính năng mới từ GitHub
+                    Tự động kiểm tra &amp; cập nhật tính năng mới từ GitHub
                   </span>
                   <input
                     type="checkbox"
@@ -473,7 +680,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 ) : (
                   <Zap className="w-4 h-4" />
                 )}
-                {isApplyingOta ? 'Đang áp dụng...' : 'Áp dụng ngay (Không cần cài lại)'}
+                {isApplyingOta ? 'Đang áp dụng...' : 'Áp dụng ngay'}
               </button>
             )}
 
@@ -500,7 +707,9 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   onClick={onCheck}
                   className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#C1272D] hover:bg-[#A02025] disabled:opacity-60 text-white text-xs sm:text-sm font-semibold"
                 >
-                  <RefreshCw className={`w-4 h-4 ${status.state === 'checking' ? 'animate-spin' : ''}`} />
+                  <RefreshCw
+                    className={`w-4 h-4 ${status.state === 'checking' ? 'animate-spin' : ''}`}
+                  />
                   Kiểm tra cập nhật ngay
                 </button>
               )}

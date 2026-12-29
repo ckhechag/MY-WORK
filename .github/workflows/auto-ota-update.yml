@@ -10,6 +10,7 @@ on:
       - 'public/**'
       - 'index.html'
       - 'package.json'
+      - 'scripts/git-meta.mjs'
       - 'scripts/pack-ota.mjs'
       - '.github/workflows/auto-ota-update.yml'
   workflow_dispatch:
@@ -29,10 +30,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout repository (full history for exact Git revision count)
         uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
 
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
@@ -63,23 +64,38 @@ jobs:
 
       - name: Pack OTA zip bundle & generate ota-manifest.json
         env:
-          GITHUB_RUN_NUMBER: ${{ github.run_number }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_SHA: ${{ github.sha }}
+          OTA_RELEASE_REPO: ${{ secrets.OTA_RELEASE_REPO }}
           OTA_CHANGELOG: ${{ inputs.changelog }}
         run: node scripts/pack-ota.mjs
 
       - name: Publish OTA bundle to fixed release tag ota-latest
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEFAULT_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OTA_RELEASE_REPO: ${{ secrets.OTA_RELEASE_REPO }}
+          OTA_RELEASE_TOKEN: ${{ secrets.OTA_RELEASE_TOKEN }}
+          SOURCE_REPO: ${{ github.repository }}
         run: |
-          if gh release view ota-latest >/dev/null 2>&1; then
+          if [ -n "$OTA_RELEASE_REPO" ] && [ -n "$OTA_RELEASE_TOKEN" ]; then
+            TARGET_REPO="$OTA_RELEASE_REPO"
+            export GH_TOKEN="$OTA_RELEASE_TOKEN"
+            echo "Publishing OTA bundle to external public release repo: $TARGET_REPO"
+          else
+            TARGET_REPO="$SOURCE_REPO"
+            export GH_TOKEN="$DEFAULT_GH_TOKEN"
+            echo "Publishing OTA bundle to repository: $TARGET_REPO"
+          fi
+
+          if gh release view ota-latest --repo "$TARGET_REPO" >/dev/null 2>&1; then
             echo "Updating existing ota-latest release assets..."
             gh release upload ota-latest \
               ota-dist/my-work-ota-bundle.zip \
               ota-dist/ota-manifest.json \
+              --repo "$TARGET_REPO" \
               --clobber
             gh release edit ota-latest \
+              --repo "$TARGET_REPO" \
               --title "MY WORK - Goi cap nhat tinh nang tu dong (OTA)" \
               --notes-file ota-dist/release-notes.md \
               --latest=false
@@ -88,6 +104,7 @@ jobs:
             gh release create ota-latest \
               ota-dist/my-work-ota-bundle.zip \
               ota-dist/ota-manifest.json \
+              --repo "$TARGET_REPO" \
               --title "MY WORK - Goi cap nhat tinh nang tu dong (OTA)" \
               --notes-file ota-dist/release-notes.md \
               --latest=false
