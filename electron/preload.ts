@@ -46,6 +46,11 @@ const electronAPI = {
     cancelPendingAuth: (): Promise<void> => ipcRenderer.invoke('auth:cancel-pending'),
     signOut: (): Promise<void> => ipcRenderer.invoke('auth:sign-out'),
     getAuthStatus: () => ipcRenderer.invoke('auth:get-status'),
+    getOAuthConfigStatus: () => ipcRenderer.invoke('auth:get-oauth-config-status'),
+    saveOAuthConfig: (payload: { clientId: string; clientSecret?: string }) =>
+      ipcRenderer.invoke('auth:save-oauth-config', payload),
+    importOAuthJsonFile: () => ipcRenderer.invoke('auth:import-oauth-json'),
+    resetOAuthConfig: () => ipcRenderer.invoke('auth:reset-oauth-config'),
   },
 };
 

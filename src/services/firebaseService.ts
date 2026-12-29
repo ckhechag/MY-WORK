@@ -51,12 +51,50 @@ export interface FirestoreErrorInfo {
   };
 }
 
-// Initialize Firebase single instance using the provisioned database ID
-const app = initializeApp(firebaseConfig);
-const dbId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+// Resolve Firebase config: prefer build-time VITE_FIREBASE_* (GitHub Secrets / .env),
+// falling back cleanly to the provisioned firebase-applet-config.json.
+const fallbackConfig = firebaseConfig as {
+  apiKey?: string;
+  authDomain?: string;
+  projectId?: string;
+  storageBucket?: string;
+  messagingSenderId?: string;
+  appId?: string;
+  firestoreDatabaseId?: string;
+};
+
+const envStr = (value: unknown): string =>
+  typeof value === 'string' ? value.replace(/[\r\n]+/g, '').trim() : '';
+
+const envProjectId = envStr(import.meta.env.VITE_FIREBASE_PROJECT_ID);
+const envDatabaseId = envStr(import.meta.env.VITE_FIREBASE_DATABASE_ID);
+const usingDifferentProject = Boolean(
+  envProjectId && fallbackConfig.projectId && envProjectId !== fallbackConfig.projectId
+);
+
+const resolvedFirebaseConfig = {
+  apiKey: envStr(import.meta.env.VITE_FIREBASE_API_KEY) || fallbackConfig.apiKey || '',
+  authDomain: envStr(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN) || fallbackConfig.authDomain || '',
+  projectId: envProjectId || fallbackConfig.projectId || '',
+  storageBucket:
+    envStr(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET) || fallbackConfig.storageBucket || '',
+  messagingSenderId:
+    envStr(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID) ||
+    fallbackConfig.messagingSenderId ||
+    '',
+  appId: envStr(import.meta.env.VITE_FIREBASE_APP_ID) || fallbackConfig.appId || '',
+};
+
+const dbId =
+  envDatabaseId || (usingDifferentProject ? undefined : fallbackConfig.firestoreDatabaseId);
+
+// Initialize Firebase single instance using the resolved database ID
+const app = initializeApp(resolvedFirebaseConfig);
 export const db = dbId ? getFirestore(app, dbId) : getFirestore(app);
 export const auth = getAuth(app);
-export const isFirebaseEnabled = Boolean(firebaseConfig.projectId && firebaseConfig.apiKey);
+export const isFirebaseEnabled = Boolean(
+  resolvedFirebaseConfig.projectId && resolvedFirebaseConfig.apiKey
+);
 
 // Least-privilege & Incremental Authorization scopes
 export const BASE_SCOPES = ['openid', 'email', 'profile'];

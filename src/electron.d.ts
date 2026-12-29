@@ -59,6 +59,24 @@ export interface ElectronAuthStatus {
   secureStorageAvailable: boolean;
 }
 
+export type OAuthConfigSource = 'user_saved' | 'embedded' | 'env' | 'none';
+
+export interface OAuthConfigStatus {
+  isConfigured: boolean;
+  source: OAuthConfigSource;
+  maskedClientId?: string;
+  hasClientSecret: boolean;
+  hasUserOverride: boolean;
+  secureStorageAvailable: boolean;
+}
+
+export interface OAuthConfigMutationResult {
+  ok: boolean;
+  cancelled?: boolean;
+  error?: string;
+  status: OAuthConfigStatus;
+}
+
 export interface ElectronAPI {
   isElectron: boolean;
   platform: string;
@@ -95,6 +113,13 @@ export interface ElectronAPI {
     cancelPendingAuth: () => Promise<void>;
     signOut: () => Promise<void>;
     getAuthStatus: () => Promise<ElectronAuthStatus>;
+    getOAuthConfigStatus: () => Promise<OAuthConfigStatus>;
+    saveOAuthConfig: (payload: {
+      clientId: string;
+      clientSecret?: string;
+    }) => Promise<OAuthConfigMutationResult>;
+    importOAuthJsonFile: () => Promise<OAuthConfigMutationResult>;
+    resetOAuthConfig: () => Promise<OAuthConfigMutationResult>;
   };
 }
 

@@ -16,6 +16,7 @@ import {
   PinOff,
   RefreshCw,
   Download,
+  Settings,
 } from 'lucide-react';
 import { AppModule, OfficialDocument, Task, User } from './types';
 import {
@@ -49,6 +50,7 @@ import { TaskManagement } from './components/TaskManagement';
 import { OfficialDocumentManagement } from './components/OfficialDocumentManagement';
 import { UpdateModal } from './components/UpdateModal';
 import { GoogleAuthWaitingModal, GooglePrivacyModal } from './components/GoogleAuthModals';
+import { GoogleOAuthSettingsModal } from './components/GoogleOAuthSettingsModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { UpdaterStatusPayload } from './electron';
 
@@ -63,6 +65,8 @@ interface ToastItem {
   id: number;
   message: string;
   type: 'success' | 'error' | 'info';
+  actionLabel?: string;
+  onAction?: () => void;
 }
 
 const NAV_ITEMS: Array<{
@@ -108,6 +112,7 @@ function MyWorkApp() {
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [showAuthWaiting, setShowAuthWaiting] = useState(false);
   const [showPrivacyModal, setShowPrivacyModal] = useState(false);
+  const [showOAuthSettings, setShowOAuthSettings] = useState(false);
 
   const isElectron = Boolean(window.electronAPI?.isElectron);
   const isWindowsElectron = isElectron && window.electronAPI?.platform === 'win32';
@@ -124,13 +129,26 @@ function MyWorkApp() {
     currentVersion: '1.0.0',
   });
 
-  const notify = useCallback((message: string, type: 'success' | 'error' | 'info' = 'info') => {
-    const id = Date.now() + Math.floor(Math.random() * 1000);
-    setToasts((prev) => [...prev.slice(-3), { id, message, type }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3600);
-  }, []);
+  const notify = useCallback(
+    (
+      message: string,
+      type: 'success' | 'error' | 'info' = 'info',
+      action?: { label: string; onClick: () => void }
+    ) => {
+      const id = Date.now() + Math.floor(Math.random() * 1000);
+      setToasts((prev) => [
+        ...prev.slice(-3),
+        { id, message, type, actionLabel: action?.label, onAction: action?.onClick },
+      ]);
+      setTimeout(
+        () => {
+          setToasts((prev) => prev.filter((t) => t.id !== id));
+        },
+        action ? 8000 : 3600
+      );
+    },
+    []
+  );
 
   // Subscribe to Electron window & auto-updater IPC events
   useEffect(() => {
@@ -267,8 +285,12 @@ function MyWorkApp() {
       if (dual?.code === 'NOT_CONFIGURED') {
         notify(
           dual.message ||
-            'Chưa cấu hình GOOGLE_DESKTOP_CLIENT_ID trong .env. Xem HUONG_DAN_DANG_NHAP_GOOGLE_CHUAN.md.',
-          'error'
+            'Chưa cấu hình Google OAuth Desktop Client. Hãy chọn tệp JSON hoặc nhập Client ID trực tiếp.',
+          'error',
+          {
+            label: 'Cấu hình Google ngay',
+            onClick: () => setShowOAuthSettings(true),
+          }
         );
         return;
       }
@@ -667,6 +689,17 @@ function MyWorkApp() {
             )}
           </button>
 
+          {/* Google OAuth Settings Button */}
+          <button
+            type="button"
+            onClick={() => setShowOAuthSettings(true)}
+            title="Cài đặt kết nối Google (OAuth Desktop / tệp JSON)"
+            aria-label="Cài đặt kết nối Google"
+            className="p-2 rounded-lg border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 hover:text-[#C1272D] transition-colors shrink-0"
+          >
+            <Settings className="w-4 h-4" />
+          </button>
+
           {isAuthenticated ? (
             <div className="flex items-center gap-2.5">
               <button
@@ -869,7 +902,24 @@ function MyWorkApp() {
                 className={`pointer-events-auto flex items-start gap-2.5 px-4 py-3 rounded-xl border shadow-lg text-xs font-medium leading-snug ${styleClass}`}
               >
                 <Icon className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{toast.message}</span>
+                <div className="space-y-2 min-w-0">
+                  <span>{toast.message}</span>
+                  {toast.actionLabel && toast.onAction && (
+                    <div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setToasts((prev) => prev.filter((t) => t.id !== toast.id));
+                          toast.onAction?.();
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#C1272D] hover:bg-[#A02025] text-white text-[11px] font-bold transition-colors"
+                      >
+                        <Settings className="w-3.5 h-3.5" />
+                        {toast.actionLabel}
+                      </button>
+                    </div>
+                  )}
+                </div>
               </motion.div>
             );
           })}
@@ -965,6 +1015,21 @@ function MyWorkApp() {
             onClose={() => setShowPrivacyModal(false)}
             onRequestScope={(scope) => void handleRequestScope(scope)}
             onSignOut={() => void handleSignOut()}
+          />
+        )}
+      </AnimatePresence>
+
+      {/* Google OAuth Desktop Settings Modal (JSON Import / Manual / 3-tier status) */}
+      <AnimatePresence>
+        {showOAuthSettings && (
+          <GoogleOAuthSettingsModal
+            isElectron={isElectron}
+            onClose={() => setShowOAuthSettings(false)}
+            onSignInNow={() => {
+              setShowOAuthSettings(false);
+              void handleGoogleSignIn();
+            }}
+            onNotify={notify}
           />
         )}
       </AnimatePresence>

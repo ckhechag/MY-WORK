@@ -13,7 +13,7 @@
     "verify:khmer": "tsx scripts/verify-khmer-calendar.ts",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
     "build:web": "vite build",
-    "build:electron": "esbuild electron/main.ts --bundle --platform=node --format=cjs --external:electron --external:electron-updater --outfile=dist-electron/main.cjs && esbuild electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/preload.cjs",
+    "build:electron": "node scripts/build-electron.mjs",
     "build": "npm run ensure:icon && npm run build:web && npm run build:electron",
     "dist:win": "npm run verify:khmer && npm run typecheck && npm run build && electron-builder --win --x64 --publish never",
     "dev:electron": "concurrently -k \"npm run dev\" \"wait-on http://127.0.0.1:3000 && npm run build:electron && electron .\"",

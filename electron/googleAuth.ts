@@ -1,14 +1,19 @@
 import { app, BrowserWindow, ipcMain, shell } from 'electron';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import http from 'node:http';
-import path from 'node:path';
 import {
   clearAuthSession,
   isSecureStorageAvailable,
   loadAuthSession,
   saveAuthSession,
 } from './tokenStore';
+import {
+  getOAuthConfigStatus,
+  importOAuthJsonFile,
+  resetUserOAuthConfig,
+  resolveGoogleOAuthConfig,
+  saveUserOAuthConfig,
+} from './oauthConfig';
 
 export const BASE_SCOPES = ['openid', 'email', 'profile'];
 export const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
@@ -66,54 +71,14 @@ interface MemoryTokenCache {
   account?: AuthAccountInfo;
 }
 
-let envLoaded = false;
 let pendingFlow: PendingAuthFlow | null = null;
 let tokenCache: MemoryTokenCache | null = null;
 
-function parseDotEnvFile(filePath: string): void {
-  if (!fs.existsSync(filePath)) return;
-  try {
-    const content = fs.readFileSync(filePath, 'utf-8');
-    for (const rawLine of content.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith('#')) continue;
-      const eqIdx = line.indexOf('=');
-      if (eqIdx <= 0) continue;
-      const key = line.slice(0, eqIdx).trim();
-      let value = line.slice(eqIdx + 1).trim();
-      if (
-        (value.startsWith('"') && value.endsWith('"')) ||
-        (value.startsWith("'") && value.endsWith("'"))
-      ) {
-        value = value.slice(1, -1);
-      }
-      if (!(key in process.env) || !process.env[key]) {
-        process.env[key] = value;
-      }
-    }
-  } catch {
-    // ignore unreadable .env files
-  }
-}
-
-function ensureEnvLoaded(): void {
-  if (envLoaded) return;
-  envLoaded = true;
-  const candidates = [
-    path.join(process.cwd(), '.env'),
-    path.join(app.getAppPath(), '.env'),
-    path.join(process.resourcesPath || '', '.env'),
-  ];
-  for (const p of candidates) {
-    if (p) parseDotEnvFile(p);
-  }
-}
-
 function getDesktopClientConfig(): { clientId: string; clientSecret: string } {
-  ensureEnvLoaded();
+  const resolved = resolveGoogleOAuthConfig();
   return {
-    clientId: (process.env.GOOGLE_DESKTOP_CLIENT_ID || '').trim(),
-    clientSecret: (process.env.GOOGLE_DESKTOP_CLIENT_SECRET || '').trim(),
+    clientId: resolved.clientId,
+    clientSecret: resolved.clientSecret,
   };
 }
 
@@ -461,7 +426,7 @@ export async function startGoogleOAuthLoopback(
       ok: false,
       code: 'NOT_CONFIGURED',
       error:
-        'Chưa cấu hình GOOGLE_DESKTOP_CLIENT_ID trong tệp .env. Vui lòng xem tệp HUONG_DAN_DANG_NHAP_GOOGLE_CHUAN.md để tạo OAuth Desktop Client trên Google Cloud Console.',
+        'Chưa cấu hình Google OAuth Desktop Client. Nhấn "Cấu hình Google ngay" để chọn tệp JSON từ Google Cloud Console hoặc nhập Client ID trực tiếp.',
       grantedScopes: [],
     };
   }
@@ -825,4 +790,19 @@ export function registerGoogleAuthIpc(getMainWindow: () => BrowserWindow | null)
   ipcMain.handle('auth:sign-out', () => revokeAndSignOutGoogle());
 
   ipcMain.handle('auth:get-status', () => getElectronAuthStatus());
+
+  ipcMain.handle('auth:get-oauth-config-status', () => getOAuthConfigStatus());
+
+  ipcMain.handle(
+    'auth:save-oauth-config',
+    (_evt, payload: { clientId: string; clientSecret?: string }) =>
+      saveUserOAuthConfig({
+        clientId: typeof payload?.clientId === 'string' ? payload.clientId : '',
+        clientSecret: typeof payload?.clientSecret === 'string' ? payload.clientSecret : '',
+      })
+  );
+
+  ipcMain.handle('auth:import-oauth-json', () => importOAuthJsonFile(getMainWindow()));
+
+  ipcMain.handle('auth:reset-oauth-config', () => resetUserOAuthConfig());
 }
