@@ -4,21 +4,15 @@ Tài liệu này hướng dẫn từng bước để biến mã nguồn **MY WOR
 
 ---
 
-## 1. Cập nhật thông tin kho lưu trữ GitHub
+## 1. Cấu hình kho lưu trữ GitHub (Tự nhận diện tự động)
 
-Mở file `package.json`, tìm mục `"build" -> "publish"` và thay 2 giá trị giữ chỗ bằng tài khoản và tên repo GitHub thật của bạn:
-
-```json
-"publish": [
-  {
-    "provider": "github",
-    "owner": "TEN_GITHUB_CUA_BAN",
-    "repo": "TEN_REPO_CUA_BAN"
-  }
-]
-```
+Mục `"build" -> "publish"` trong `package.json` đã được cấu hình `{ "provider": "github" }` để `electron-builder` **tự động nhận diện** `owner` và `repo` từ kho GitHub hiện tại khi chạy GitHub Actions — bạn **không cần** sửa tay chuỗi giữ chỗ nào nữa.
 
 > Lưu ý: Repo nên ở chế độ **Public** để người dùng tải bản cài đặt và `electron-updater` kiểm tra bản mới mà không cần token cá nhân.
+
+Khi chạy thủ công trong tab **Actions → Release MY WORK Windows EXE → Run workflow**:
+- Giữ `publish_release = false` (mặc định) để chỉ build `.exe` và tải qua mục **Artifacts** (không tạo Release, không sợ trùng tag).
+- Tick `publish_release = true` nếu bạn muốn đăng trực tiếp lên **GitHub Releases**.
 
 ---
 

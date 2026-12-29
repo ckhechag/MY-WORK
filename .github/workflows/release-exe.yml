@@ -3,11 +3,16 @@ name: Release MY WORK Windows EXE
 on:
   push:
     tags:
-      - 'v*.*.*'
+      - 'v*'
   workflow_dispatch:
     inputs:
+      publish_release:
+        description: 'Dang len GitHub Releases (mac dinh tat de chi tai qua Artifacts)'
+        required: false
+        default: false
+        type: boolean
       release_note:
-        description: 'Ghi chú phiên bản (tùy chọn)'
+        description: 'Ghi chu phien ban (tuy chon)'
         required: false
         type: string
 
@@ -16,7 +21,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build & Publish NSIS Installer (.exe)
+    name: Build Windows NSIS Installer (.exe)
     runs-on: windows-latest
 
     steps:
@@ -27,28 +32,65 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '20'
-          cache: 'npm'
 
       - name: Install dependencies
-        run: npm ci
+        shell: pwsh
+        run: |
+          if (Test-Path "package-lock.json") {
+            Write-Host "Found package-lock.json -> running npm ci"
+            npm ci --no-audit --no-fund
+          } else {
+            Write-Host "No package-lock.json found -> running npm install"
+            npm install --no-audit --no-fund
+          }
+
+      - name: Ensure Windows icon (build/icon.ico)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "build/icon.ico") -or ((Get-Item "build/icon.ico").Length -eq 0)) {
+            Write-Host "build/icon.ico missing or empty -> generating via scripts/generate-icon.mjs"
+            npm run generate:icon
+          } else {
+            Write-Host "build/icon.ico is ready ($((Get-Item 'build/icon.ico').Length) bytes)"
+          }
 
       - name: Verify Khmer Chankitek calendar accuracy
         run: npm run verify:khmer
 
-      - name: Type-check web and Electron code
-        run: npm run typecheck
+      - name: Type-check TypeScript (Web & Electron)
+        shell: pwsh
+        run: |
+          npx tsc --noEmit
+          npx tsc -p tsconfig.electron.json --noEmit
 
       - name: Build Vite web app & Electron main/preload
         run: npm run build
 
-      - name: Build & publish Windows installer (.exe) to GitHub Releases
+      - name: Build Windows installer (.exe)
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
         run: |
-          if ("${{ github.ref_type }}" -eq "tag") {
-            npx electron-builder --win --publish always
+          $isTag = ("${{ github.event_name }}" -eq "push") -and ("${{ github.ref }}" -like "refs/tags/v*")
+          $manualPublish = ("${{ github.event_name }}" -eq "workflow_dispatch") -and ("${{ inputs.publish_release }}" -eq "true")
+          if ($isTag -or $manualPublish) {
+            Write-Host "Publishing MY WORK installer to GitHub Releases ($env:REPO_OWNER/$env:REPO_NAME)..."
+            npx electron-builder --win --x64 --publish always -c.publish.provider=github -c.publish.owner="$env:REPO_OWNER" -c.publish.repo="$env:REPO_NAME"
           } else {
-            npx electron-builder --win --publish never
+            Write-Host "Building MY WORK installer for Artifacts only (--publish never)..."
+            npx electron-builder --win --x64 --publish never -c.publish.provider=github -c.publish.owner="$env:REPO_OWNER" -c.publish.repo="$env:REPO_NAME"
+          }
+
+      - name: List generated release files
+        shell: pwsh
+        run: |
+          if (Test-Path "release") {
+            Get-ChildItem -Path "release" -File | Select-Object Name, Length
+          } else {
+            throw "Release output directory 'release' was not created!"
           }
 
       - name: Upload installer artifacts (14 days retention)

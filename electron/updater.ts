@@ -54,13 +54,35 @@ function writePrefs(prefs: UpdaterPrefs): void {
 }
 
 export function getGitHubReleasesUrl(): string {
+  // 1. In packaged builds, electron-builder writes exact owner/repo into resources/app-update.yml
+  try {
+    const updateYmlPath = path.join(process.resourcesPath || '', 'app-update.yml');
+    if (updateYmlPath && fs.existsSync(updateYmlPath)) {
+      const yml = fs.readFileSync(updateYmlPath, 'utf-8');
+      const ownerMatch = yml.match(/^owner:\s*['"]?([^\s'"]+)['"]?/m);
+      const repoMatch = yml.match(/^repo:\s*['"]?([^\s'"]+)['"]?/m);
+      if (ownerMatch?.[1] && repoMatch?.[1] && !ownerMatch[1].startsWith('REPLACE_')) {
+        return `https://github.com/${ownerMatch[1]}/${repoMatch[1]}/releases`;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  // 2. Fallback to package.json build.publish (object or array)
   try {
     const pkgPath = path.join(app.getAppPath(), 'package.json');
     const raw = fs.readFileSync(pkgPath, 'utf-8');
+    type PublishEntry = { provider?: string; owner?: string; repo?: string };
     const pkg = JSON.parse(raw) as {
-      build?: { publish?: Array<{ provider?: string; owner?: string; repo?: string }> };
+      build?: { publish?: PublishEntry | PublishEntry[] };
     };
-    const gh = pkg.build?.publish?.find((p) => p.provider === 'github');
+    const publishList = Array.isArray(pkg.build?.publish)
+      ? pkg.build?.publish
+      : pkg.build?.publish
+      ? [pkg.build.publish]
+      : [];
+    const gh = publishList.find((p) => p.provider === 'github');
     if (gh?.owner && gh?.repo && !gh.owner.startsWith('REPLACE_')) {
       return `https://github.com/${gh.owner}/${gh.repo}/releases`;
     }
