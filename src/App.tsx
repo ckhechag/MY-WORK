@@ -651,11 +651,18 @@ function MyWorkApp() {
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeModule === item.id;
+            const needsSignInDot =
+              !isAuthenticated && (item.id === 'tasks' || item.id === 'documents');
             return (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => navigateTo(item.id)}
+                title={
+                  needsSignInDot
+                    ? `${item.label} — Đăng nhập Google để tự động đồng bộ Drive & Lịch`
+                    : item.label
+                }
                 className={`relative inline-flex items-center gap-1.5 xl:gap-2 px-2.5 xl:px-3.5 py-2 rounded-lg text-[13px] xl:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 ${
                   isActive
                     ? 'text-[#C1272D] bg-red-50'
@@ -665,6 +672,12 @@ function MyWorkApp() {
                 <Icon className="w-4 h-4 shrink-0" />
                 <span className="xl:hidden">{item.shortLabel}</span>
                 <span className="hidden xl:inline">{item.label}</span>
+                {needsSignInDot && (
+                  <span
+                    aria-hidden="true"
+                    className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+                  />
+                )}
                 {isActive && (
                   <motion.span
                     layoutId="activeNavUnderline"
@@ -731,21 +744,27 @@ function MyWorkApp() {
               <button
                 type="button"
                 onClick={() => setShowPrivacyModal(true)}
-                title="Quyền riêng tư & Kết nối Google"
+                title="Đã đăng nhập Google — Xem quyền riêng tư & kết nối"
                 className="flex items-center gap-2 px-1.5 py-1 rounded-lg hover:bg-slate-100 transition-colors text-left"
               >
-                {user.picture ? (
-                  <img
-                    src={user.picture}
-                    alt={user.name}
-                    referrerPolicy="no-referrer"
-                    className="w-8 h-8 rounded-full border border-slate-200 object-cover shrink-0"
+                <div className="relative shrink-0">
+                  {user.picture ? (
+                    <img
+                      src={user.picture}
+                      alt={user.name}
+                      referrerPolicy="no-referrer"
+                      className="w-8 h-8 rounded-full border border-slate-200 object-cover"
+                    />
+                  ) : (
+                    <div className="w-8 h-8 rounded-full bg-slate-800 text-white flex items-center justify-center text-xs font-bold">
+                      {(user.name || 'U').slice(0, 1).toUpperCase()}
+                    </div>
+                  )}
+                  <span
+                    aria-hidden="true"
+                    className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-white"
                   />
-                ) : (
-                  <div className="w-8 h-8 rounded-full bg-slate-800 text-white flex items-center justify-center text-xs font-bold shrink-0">
-                    {(user.name || 'U').slice(0, 1).toUpperCase()}
-                  </div>
-                )}
+                </div>
                 <div className="hidden md:block text-left max-w-[140px]">
                   <p className="text-xs font-bold text-slate-900 truncate leading-tight">
                     {user.name}
@@ -770,11 +789,16 @@ function MyWorkApp() {
               type="button"
               disabled={isSigningIn}
               onClick={() => void handleGoogleSignIn()}
-              className="gsi-material-button text-xs sm:text-sm py-1.5 px-3"
+              title="Đăng nhập 1 lần để tự động đồng bộ Google Drive, Google Lịch và dữ liệu đám mây"
+              className="relative gsi-material-button text-xs sm:text-sm py-1.5 px-3"
             >
               <GoogleLogoSvg />
               <span className="hidden sm:inline">Đăng nhập bằng Google</span>
               <span className="sm:hidden">Đăng nhập</span>
+              <span
+                aria-hidden="true"
+                className="w-2.5 h-2.5 rounded-full bg-amber-400 ring-2 ring-white animate-pulse ml-0.5 shrink-0"
+              />
             </button>
           )}
 
@@ -792,12 +816,19 @@ function MyWorkApp() {
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeModule === item.id;
+            const needsSignInDot =
+              !isAuthenticated && (item.id === 'tasks' || item.id === 'documents');
             return (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => navigateTo(item.id)}
-                className={`flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 px-2 py-1.5 sm:py-2 rounded-lg text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap ${
+                title={
+                  needsSignInDot
+                    ? `${item.label} — Đăng nhập Google để tự động đồng bộ Drive & Lịch`
+                    : item.label
+                }
+                className={`relative flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 px-2 py-1.5 sm:py-2 rounded-lg text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap ${
                   isActive
                     ? 'bg-[#C1272D] text-white shadow-xs'
                     : 'text-slate-700 hover:bg-slate-100'
@@ -805,6 +836,14 @@ function MyWorkApp() {
               >
                 <Icon className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
                 <span className="truncate">{item.shortLabel}</span>
+                {needsSignInDot && (
+                  <span
+                    aria-hidden="true"
+                    className={`absolute top-1 right-1.5 w-1.5 h-1.5 rounded-full ${
+                      isActive ? 'bg-amber-200' : 'bg-amber-400'
+                    }`}
+                  />
+                )}
               </button>
             );
           })}
@@ -833,6 +872,7 @@ function MyWorkApp() {
               <TaskManagement
                 user={user}
                 tasks={tasks}
+                isAuthenticated={isAuthenticated}
                 hasDriveToken={hasDriveToken}
                 onRequestDriveAccess={handleRequestDriveAccess}
                 onSaveTask={handleSaveTask}
@@ -845,7 +885,9 @@ function MyWorkApp() {
               <OfficialDocumentManagement
                 user={user}
                 documents={documents}
+                isAuthenticated={isAuthenticated}
                 hasDriveToken={hasDriveToken}
+                onSignIn={() => void handleGoogleSignIn()}
                 onRequestDriveAccess={handleRequestDriveAccess}
                 onSaveDocument={handleSaveDocument}
                 onDeleteDocument={handleDeleteDocument}

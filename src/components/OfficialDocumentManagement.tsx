@@ -42,7 +42,9 @@ import { FileIcon } from './FileIcon';
 interface OfficialDocumentManagementProps {
   user: User;
   documents: OfficialDocument[];
+  isAuthenticated: boolean;
   hasDriveToken: boolean;
+  onSignIn: () => void;
   onRequestDriveAccess: (interactive: boolean) => Promise<string | null>;
   onSaveDocument: (docItem: OfficialDocument) => Promise<OfficialDocument>;
   onDeleteDocument: (docId: string) => Promise<void>;
@@ -53,7 +55,9 @@ interface OfficialDocumentManagementProps {
 export const OfficialDocumentManagement: React.FC<OfficialDocumentManagementProps> = ({
   user,
   documents,
+  isAuthenticated,
   hasDriveToken,
+  onSignIn,
   onRequestDriveAccess,
   onSaveDocument,
   onDeleteDocument,
@@ -234,55 +238,66 @@ export const OfficialDocumentManagement: React.FC<OfficialDocumentManagementProp
         </div>
       </div>
 
-      {/* Google Drive Connection Banner */}
-      <div
-        className={`rounded-2xl border px-4 sm:px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
-          hasDriveToken
-            ? 'bg-emerald-50/70 border-emerald-200'
-            : 'bg-amber-50/70 border-amber-200'
-        }`}
-      >
-        <div className="flex items-start sm:items-center gap-3">
-          <div
-            className={`p-2 rounded-xl shrink-0 ${
-              hasDriveToken ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'
-            }`}
-          >
-            <HardDrive className="w-4 h-4" />
-          </div>
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-sm font-bold text-slate-900">Google Drive lưu trữ văn bản</span>
-              <span
-                className={`text-xs font-semibold ${
-                  hasDriveToken ? 'text-emerald-700' : 'text-amber-800'
-                }`}
-              >
-                {hasDriveToken ? '· Đã kết nối tự động' : '· Chưa lưu token Drive (dự phòng lưu cục bộ)'}
-              </span>
-            </div>
-            <p className="text-xs text-slate-600 mt-0.5">
-              Thư mục đích tự động:{' '}
-              <strong className="font-mono text-slate-800">
-                Quản lý văn bản/{selectedYear === 'all' ? currentYear : selectedYear}
-              </strong>
-            </p>
-          </div>
+      {/* Google Drive Status Bar (Zero-friction auto-connected when signed in) */}
+      {isAuthenticated && hasDriveToken ? (
+        <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 px-4 sm:px-5 py-2.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs sm:text-sm text-emerald-900">
+          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+          <span className="font-semibold">
+            Google Drive đã kết nối tự động theo tài khoản ({user.email || user.name})
+          </span>
+          <span className="text-emerald-400 hidden sm:inline">•</span>
+          <span className="text-xs text-emerald-800">
+            Thư mục lưu:{' '}
+            <strong className="font-mono text-emerald-950">
+              Quản lý văn bản/{selectedYear === 'all' ? currentYear : selectedYear}
+            </strong>
+          </span>
         </div>
-        <button
-          type="button"
-          disabled={isConnectingDrive}
-          onClick={handleConnectDrive}
-          className={`inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 ${
-            hasDriveToken
-              ? 'bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-50'
-              : 'bg-amber-600 hover:bg-amber-700 text-white'
-          }`}
-        >
-          {isConnectingDrive ? <Loader2 className="w-4 h-4 animate-spin" /> : <FolderOpen className="w-4 h-4" />}
-          {hasDriveToken ? 'Kết nối lại Google Drive' : 'Kết nối Google Drive ngay'}
-        </button>
-      </div>
+      ) : (
+        <div className="rounded-2xl border border-amber-200 bg-amber-50/70 px-4 sm:px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-3">
+            <div className="p-2 rounded-xl bg-amber-100 text-amber-700 shrink-0">
+              <HardDrive className="w-4 h-4" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-bold text-slate-900">Google Drive lưu trữ văn bản</span>
+                <span className="text-xs font-semibold text-amber-800">
+                  {isAuthenticated
+                    ? '· Chưa cấp quyền Drive (dự phòng lưu cục bộ)'
+                    : '· Chưa đăng nhập Google (dự phòng lưu cục bộ)'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-600 mt-0.5">
+                Thư mục đích tự động:{' '}
+                <strong className="font-mono text-slate-800">
+                  Quản lý văn bản/{selectedYear === 'all' ? currentYear : selectedYear}
+                </strong>
+              </p>
+            </div>
+          </div>
+          {isAuthenticated ? (
+            <button
+              type="button"
+              disabled={isConnectingDrive}
+              onClick={handleConnectDrive}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0"
+            >
+              {isConnectingDrive ? <Loader2 className="w-4 h-4 animate-spin" /> : <FolderOpen className="w-4 h-4" />}
+              Cấp quyền Google Drive
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onSignIn}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0"
+            >
+              <FolderOpen className="w-4 h-4" />
+              Đăng nhập Google để kết nối Drive
+            </button>
+          )}
+        </div>
+      )}
 
       {/* 4 Quick Stat Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">

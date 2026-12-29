@@ -18,6 +18,7 @@ import {
 } from './updater';
 import {
   cancelPendingGoogleAuth,
+  disposeGoogleAuthTimers,
   registerGoogleAuthIpc,
 } from './googleAuth';
 
@@ -427,6 +428,7 @@ if (!gotTheLock) {
   app.on('will-quit', () => {
     globalShortcut.unregisterAll();
     cancelPendingGoogleAuth();
+    disposeGoogleAuthTimers();
     disposeAutoUpdater();
   });
 

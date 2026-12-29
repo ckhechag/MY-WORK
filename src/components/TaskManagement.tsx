@@ -54,6 +54,7 @@ import { FileIcon } from './FileIcon';
 interface TaskManagementProps {
   user: User;
   tasks: Task[];
+  isAuthenticated: boolean;
   hasDriveToken: boolean;
   onRequestDriveAccess: (interactive: boolean, requiredScope?: string) => Promise<string | null>;
   onSaveTask: (task: Task, isNew: boolean) => Promise<Task>;
@@ -88,6 +89,7 @@ const AGENCY_KEY = 'my_work_agency_config';
 export const TaskManagement: React.FC<TaskManagementProps> = ({
   user,
   tasks,
+  isAuthenticated,
   hasDriveToken,
   onRequestDriveAccess,
   onSaveTask,
@@ -750,6 +752,7 @@ export const TaskManagement: React.FC<TaskManagementProps> = ({
         {showCreateModal && (
           <CreateTaskModal
             user={user}
+            isAuthenticated={isAuthenticated}
             hasDriveToken={hasDriveToken}
             onRequestDriveAccess={onRequestDriveAccess}
             onSave={async (newTask) => {
@@ -909,6 +912,7 @@ export const TaskManagement: React.FC<TaskManagementProps> = ({
 
 interface CreateTaskModalProps {
   user: User;
+  isAuthenticated: boolean;
   hasDriveToken: boolean;
   onRequestDriveAccess: (interactive: boolean, requiredScope?: string) => Promise<string | null>;
   onSave: (task: Task) => Promise<void>;
@@ -918,6 +922,7 @@ interface CreateTaskModalProps {
 
 const CreateTaskModal: React.FC<CreateTaskModalProps> = ({
   user,
+  isAuthenticated,
   hasDriveToken,
   onRequestDriveAccess,
   onSave,
@@ -1030,24 +1035,17 @@ const CreateTaskModal: React.FC<CreateTaskModalProps> = ({
       if (syncToCalendar) {
         setStatusMsg('Đang đồng bộ sang Google Lịch...');
         try {
-          let calToken = await onRequestDriveAccess(false, 'https://www.googleapis.com/auth/calendar.events');
-          if (!calToken) calToken = await onRequestDriveAccess(true, 'https://www.googleapis.com/auth/calendar.events');
+          const calToken = await onRequestDriveAccess(false, 'https://www.googleapis.com/auth/calendar.events');
           if (calToken) {
-            try {
-              await calendarService.createEvent(calToken, taskObj);
-              onNotify('Đã đồng bộ sự kiện sang Google Lịch!', 'success');
-            } catch (calErr) {
-              const status = (calErr as Error & { status?: number }).status;
-              if (status === 401) {
-                const retryToken = await onRequestDriveAccess(true, 'https://www.googleapis.com/auth/calendar.events');
-                if (retryToken) {
-                  await calendarService.createEvent(retryToken, taskObj);
-                  onNotify('Đã đồng bộ sự kiện sang Google Lịch!', 'success');
-                }
-              } else {
-                throw calErr;
-              }
-            }
+            await calendarService.createEvent(calToken, taskObj);
+            onNotify('Đã đồng bộ sự kiện sang Google Lịch!', 'success');
+          } else {
+            onNotify(
+              isAuthenticated
+                ? 'Công việc đã lưu. Chưa có quyền Google Lịch để đồng bộ tự động.'
+                : 'Công việc đã lưu cục bộ. Đăng nhập Google ở góc trên để đồng bộ Google Lịch.',
+              'info'
+            );
           }
         } catch (calErr) {
           console.warn('Đồng bộ Google Lịch thất bại:', calErr);
@@ -1162,9 +1160,11 @@ const CreateTaskModal: React.FC<CreateTaskModalProps> = ({
                 File đính kèm ({selectedFiles.length}/10)
               </label>
               <span className="text-[11px] text-slate-500">
-                {hasDriveToken
+                {isAuthenticated && hasDriveToken
                   ? 'Lưu tự động lên Google Drive (QUẢN LÝ CÔNG VIỆC)'
-                  : 'Chưa kết nối Drive — tự động lưu cục bộ an toàn'}
+                  : isAuthenticated
+                  ? 'Tài khoản chưa cấp quyền Drive — tự động lưu cục bộ an toàn'
+                  : 'Đăng nhập Google ở góc trên để tự động lưu Drive (hiện lưu cục bộ)'}
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-2">

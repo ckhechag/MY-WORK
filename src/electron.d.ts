@@ -48,6 +48,7 @@ export interface ElectronAuthResult {
   grantedScopes: string[];
   account?: ElectronAuthAccount;
   user?: ElectronUserProfile;
+  offline?: boolean;
 }
 
 export interface ElectronRefreshResult {
@@ -117,10 +118,11 @@ export interface ElectronAPI {
   auth: {
     signIn: (options?: {
       scopes?: string[];
-      prompt?: 'select_account' | 'consent';
+      prompt?: 'select_account' | 'consent' | 'consent select_account';
     }) => Promise<ElectronAuthResult>;
     requestAdditionalScopes: (scopes: string[]) => Promise<ElectronAuthResult>;
     getValidAccessToken: (requiredScope?: string) => Promise<ElectronRefreshResult>;
+    forceRefreshToken: (requiredScope?: string) => Promise<ElectronRefreshResult>;
     reopenPendingAuth: () => Promise<boolean>;
     cancelPendingAuth: () => Promise<void>;
     signOut: () => Promise<void>;

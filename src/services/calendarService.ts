@@ -12,6 +12,12 @@ function toISODateOnly(date: Date): string {
   return format(date, 'yyyy-MM-dd');
 }
 
+let calendarTokenRefresher: (() => Promise<string | null>) | null = null;
+
+export function setCalendarTokenRefresher(refresher: (() => Promise<string | null>) | null) {
+  calendarTokenRefresher = refresher;
+}
+
 export interface CalendarCreateResult {
   id?: string;
   htmlLink?: string;
@@ -69,14 +75,30 @@ export async function createEvent(accessToken: string, task: Task): Promise<Cale
     body.location = safeLink;
   }
 
-  const res = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(body),
-  });
+  const doPost = (token: string) =>
+    fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+
+  let activeToken = accessToken;
+  let res = await doPost(activeToken);
+
+  if (res.status === 401 && calendarTokenRefresher) {
+    try {
+      const refreshedToken = await calendarTokenRefresher();
+      if (refreshedToken && refreshedToken !== activeToken) {
+        activeToken = refreshedToken;
+        res = await doPost(activeToken);
+      }
+    } catch {
+      // Keep original 401 response for standard error handling
+    }
+  }
 
   if (res.status === 401) {
     const err = new Error('401: Phiên làm việc Google Lịch đã hết hạn.');
@@ -99,4 +121,5 @@ export async function createEvent(accessToken: string, task: Task): Promise<Cale
 
 export const calendarService = {
   createEvent,
+  setCalendarTokenRefresher,
 };

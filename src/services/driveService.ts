@@ -7,9 +7,14 @@ export interface DriveUploadResult {
 }
 
 let onTokenInvalidHandler: (() => void) | null = null;
+let driveTokenRefresher: (() => Promise<string | null>) | null = null;
 
 export function setDriveTokenInvalidHandler(handler: (() => void) | null) {
   onTokenInvalidHandler = handler;
+}
+
+export function setDriveTokenRefresher(refresher: (() => Promise<string | null>) | null) {
+  driveTokenRefresher = refresher;
 }
 
 function handleDriveHttpError(status: number, context: string): never {
@@ -22,6 +27,38 @@ function handleDriveHttpError(status: number, context: string): never {
     throw new Error(`403: Thiếu quyền truy cập Google Drive (${context}). Vui lòng cấp quyền lại cho ứng dụng.`);
   }
   throw new Error(`Lỗi Google Drive (${status}) khi ${context}.`);
+}
+
+async function fetchWithDriveRetry(
+  url: string,
+  accessToken: string,
+  init: Omit<RequestInit, 'headers'> & { headers?: Record<string, string> } = {}
+): Promise<{ res: Response; activeToken: string }> {
+  const doFetch = (token: string) =>
+    fetch(url, {
+      ...init,
+      headers: {
+        ...(init.headers || {}),
+        Authorization: `Bearer ${token}`,
+      },
+    });
+
+  let activeToken = accessToken;
+  let res = await doFetch(activeToken);
+
+  if (res.status === 401 && driveTokenRefresher) {
+    try {
+      const refreshedToken = await driveTokenRefresher();
+      if (refreshedToken && refreshedToken !== activeToken) {
+        activeToken = refreshedToken;
+        res = await doFetch(activeToken);
+      }
+    } catch {
+      // Keep original 401 response for standard error handling
+    }
+  }
+
+  return { res, activeToken };
 }
 
 function escapeDriveQueryValue(val: string): string {
@@ -43,9 +80,7 @@ export async function createFolderIfMissing(
   }
 
   const searchUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=5`;
-  const searchRes = await fetch(searchUrl, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
+  const { res: searchRes, activeToken } = await fetchWithDriveRetry(searchUrl, accessToken);
 
   if (!searchRes.ok) {
     handleDriveHttpError(searchRes.status, `tìm thư mục "${folderName}"`);
@@ -64,14 +99,17 @@ export async function createFolderIfMissing(
     metadata.parents = [parentFolderId];
   }
 
-  const createRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id,name', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(metadata),
-  });
+  const { res: createRes } = await fetchWithDriveRetry(
+    'https://www.googleapis.com/drive/v3/files?fields=id,name',
+    activeToken,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(metadata),
+    }
+  );
 
   if (!createRes.ok) {
     handleDriveHttpError(createRes.status, `tạo thư mục "${folderName}"`);
@@ -117,13 +155,11 @@ export async function uploadFile(
   );
   formData.append('file', file);
 
-  const res = await fetch(
+  const { res } = await fetchWithDriveRetry(
     'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,webViewLink,iconLink',
+    accessToken,
     {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-      },
       body: formData,
     }
   );
@@ -141,12 +177,13 @@ export async function uploadFile(
 export async function deleteFile(accessToken: string, fileId: string): Promise<void> {
   if (!fileId || fileId.startsWith('local_')) return;
 
-  const res = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`, {
-    method: 'DELETE',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-    },
-  });
+  const { res } = await fetchWithDriveRetry(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`,
+    accessToken,
+    {
+      method: 'DELETE',
+    }
+  );
 
   if (res.status === 404) return;
   if (!res.ok) {
@@ -160,4 +197,5 @@ export const driveService = {
   uploadFile,
   deleteFile,
   setDriveTokenInvalidHandler,
+  setDriveTokenRefresher,
 };

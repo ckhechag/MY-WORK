@@ -45,10 +45,10 @@ export const GoogleAuthWaitingModal: React.FC<GoogleAuthWaitingModalProps> = ({
 
         <div className="space-y-2">
           <h2 className="text-base font-bold text-slate-900">
-            Đang chờ xác nhận tài khoản trên trình duyệt hệ thống...
+            Đang chờ xác nhận trong cửa sổ đăng nhập Google...
           </h2>
           <p className="text-xs text-slate-600 leading-relaxed">
-            Để tuân thủ chính sách bảo mật của Google (RFC 8252 &amp; PKCE), MY WORK mở trình duyệt mặc định (Chrome / Edge) thay vì cửa sổ nhúng. Sau khi xác nhận xong, cửa sổ phần mềm sẽ tự động nổi lên.
+            Để tuân thủ chính sách bảo mật Google (RFC 8252 &amp; PKCE), MY WORK mở pop-up trình duyệt gọn nhẹ (Edge / Chrome) nằm ngay giữa ứng dụng. Xác nhận xong, pop-up sẽ tự đóng và phần mềm tự ghi nhớ phiên đăng nhập.
           </p>
         </div>
 

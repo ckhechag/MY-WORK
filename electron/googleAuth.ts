@@ -1,6 +1,9 @@
-import { app, BrowserWindow, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, screen, shell } from 'electron';
+import { ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import {
   clearAuthSession,
   isSecureStorageAvailable,
@@ -19,6 +22,13 @@ import {
 export const BASE_SCOPES = ['openid', 'email', 'profile'];
 export const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 export const CALENDAR_EVENTS_SCOPE = 'https://www.googleapis.com/auth/calendar.events';
+export const ALL_REQUIRED_SCOPES = [
+  'openid',
+  'email',
+  'profile',
+  DRIVE_FILE_SCOPE,
+  CALENDAR_EVENTS_SCOPE,
+];
 
 const GOOGLE_AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
@@ -28,6 +38,7 @@ const GOOGLE_USERINFO_ENDPOINT = 'https://www.googleapis.com/oauth2/v3/userinfo'
 const CALLBACK_PATH = '/oauth/callback';
 const AUTH_TIMEOUT_MS = 180_000; // 180 seconds
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000; // Refresh if < 5 minutes remaining
+const BACKGROUND_REFRESH_INTERVAL_MS = 45 * 60 * 1000; // Every 45 minutes
 
 export interface AuthAccountInfo {
   id?: string;
@@ -52,6 +63,7 @@ export interface ElectronAuthResult {
   grantedScopes: string[];
   account?: AuthAccountInfo;
   user?: ElectronUserProfile;
+  offline?: boolean;
 }
 
 export interface ElectronAuthStatus {
@@ -69,6 +81,7 @@ interface PendingAuthFlow {
   server: http.Server;
   timer: NodeJS.Timeout;
   authUrl: string;
+  popupProcess: ChildProcess | null;
   cancel: (reason?: string) => void;
 }
 
@@ -82,6 +95,7 @@ interface MemoryTokenCache {
 
 let pendingFlow: PendingAuthFlow | null = null;
 let tokenCache: MemoryTokenCache | null = null;
+let backgroundRefreshTimer: NodeJS.Timeout | null = null;
 
 function getDesktopClientConfig(): { clientId: string; clientSecret: string } {
   const resolved = resolveGoogleOAuthConfig();
@@ -150,7 +164,7 @@ function buildCallbackHtml(options: {
   const accent = options.success ? '#15803d' : '#C1272D';
   const icon = options.success ? '&#10003;' : '!';
   const autoCloseScript = options.success
-    ? '<script>setTimeout(function(){try{window.close();}catch(e){}},2000);</script>'
+    ? `<script>setTimeout(function(){try{window.open('','_self');window.close();}catch(e){}},350);</script>`
     : '';
   return `<!doctype html>
 <html lang="vi">
@@ -160,13 +174,13 @@ function buildCallbackHtml(options: {
   <title>${safeTitle} - MY WORK</title>
   <style>
     body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#F4F6F9;font-family:"Segoe UI",system-ui,-apple-system,sans-serif;color:#0f172a;padding:24px;}
-    .card{max-width:460px;width:100%;background:#fff;border:1px solid #e2e8f0;border-radius:18px;box-shadow:0 12px 32px rgba(15,23,42,.08);overflow:hidden;text-align:center;}
+    .card{max-width:440px;width:100%;background:#fff;border:1px solid #e2e8f0;border-radius:18px;box-shadow:0 12px 32px rgba(15,23,42,.08);overflow:hidden;text-align:center;}
     .bar{height:6px;background:#C1272D;}
-    .body{padding:36px 28px 32px;}
-    .badge{width:56px;height:56px;border-radius:50%;margin:0 auto 18px;display:flex;align-items:center;justify-content:center;background:${accent};color:#fff;font-size:26px;font-weight:700;}
+    .body{padding:34px 26px 28px;}
+    .badge{width:54px;height:54px;border-radius:50%;margin:0 auto 16px;display:flex;align-items:center;justify-content:center;background:${accent};color:#fff;font-size:24px;font-weight:700;}
     .brand{display:inline-flex;align-items:center;gap:8px;font-size:12px;font-weight:800;letter-spacing:.08em;color:#C1272D;margin-bottom:14px;}
-    h1{font-size:20px;margin:0 0 10px;line-height:1.35;}
-    p{font-size:14px;color:#475569;line-height:1.6;margin:0 0 22px;}
+    h1{font-size:19px;margin:0 0 10px;line-height:1.35;}
+    p{font-size:13.5px;color:#475569;line-height:1.55;margin:0 0 18px;}
     .hint{font-size:12px;color:#94a3b8;}
   </style>
 </head>
@@ -178,7 +192,7 @@ function buildCallbackHtml(options: {
       <div class="badge">${icon}</div>
       <h1>${safeTitle}</h1>
       <p>${safeMessage}</p>
-      <div class="hint">${options.success ? 'Tab này sẽ tự đóng sau 2 giây hoặc bạn có thể đóng thủ công.' : 'Bạn có thể đóng tab trình duyệt này và quay lại MY WORK.'}</div>
+      <div class="hint">${options.success ? 'Cửa sổ sẽ tự động đóng sau giây lát...' : 'Bạn có thể đóng cửa sổ này và quay lại MY WORK.'}</div>
     </div>
   </div>
   ${autoCloseScript}
@@ -193,7 +207,7 @@ function focusMainWindow(getMainWindow: () => BrowserWindow | null): void {
   if (win.isMinimized()) win.restore();
   win.show();
   win.focus();
-  // Briefly elevate above Chrome on Windows so the user immediately sees MY WORK logged in
+  // Briefly elevate above browser pop-up on Windows so user immediately sees MY WORK logged in
   try {
     win.setAlwaysOnTop(true, 'floating');
     setTimeout(() => {
@@ -206,11 +220,105 @@ function focusMainWindow(getMainWindow: () => BrowserWindow | null): void {
   }
 }
 
-function closePendingFlow(): void {
+function findSystemChromiumBrowser(): string | null {
+  if (process.platform !== 'win32') return null;
+  const localAppData = process.env.LOCALAPPDATA || '';
+  const candidates = [
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    localAppData ? path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe') : '',
+  ].filter(Boolean);
+
+  for (const exePath of candidates) {
+    try {
+      if (fs.existsSync(exePath)) return exePath;
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+function terminatePopupProcess(proc: ChildProcess | null, delayMs = 0): void {
+  if (!proc || proc.killed || proc.exitCode !== null) return;
+  const killNow = () => {
+    try {
+      if (!proc.killed && proc.exitCode === null) {
+        proc.kill();
+      }
+    } catch {
+      // ignore already exited
+    }
+  };
+  if (delayMs > 0) {
+    const t = setTimeout(killNow, delayMs);
+    t.unref?.();
+  } else {
+    killNow();
+  }
+}
+
+/**
+ * Opens an RFC 8252-compliant system browser (Edge/Chrome) in clean `--app` window mode,
+ * centered snugly over `mainWindow` so it behaves like a native pop-up with no address bar/tabs
+ * and never triggers Google's `403: disallowed_useragent`.
+ */
+function openSnugAuthPopup(
+  mainWindow: BrowserWindow | null,
+  authUrl: string
+): ChildProcess | null {
+  const browserPath = findSystemChromiumBrowser();
+  if (!browserPath) {
+    void shell.openExternal(authUrl);
+    return null;
+  }
+
+  let popupWidth = 480;
+  let popupHeight = 640;
+  let popupX = 100;
+  let popupY = 80;
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    const bounds = mainWindow.getBounds();
+    const workArea = screen.getDisplayMatching(bounds).workArea;
+    popupWidth = Math.min(Math.max(440, Math.round(bounds.width * 0.52)), 520);
+    popupHeight = Math.min(Math.max(580, Math.round(bounds.height * 0.86)), 680);
+    popupX = Math.max(workArea.x, Math.round(bounds.x + (bounds.width - popupWidth) / 2));
+    popupY = Math.max(workArea.y, Math.round(bounds.y + (bounds.height - popupHeight) / 2));
+  }
+
+  const profileDir = path.join(app.getPath('userData'), 'oauth-popup-profile');
+  try {
+    fs.mkdirSync(profileDir, { recursive: true });
+    const args = [
+      `--app=${authUrl}`,
+      `--window-size=${popupWidth},${popupHeight}`,
+      `--window-position=${popupX},${popupY}`,
+      '--new-window',
+      `--user-data-dir=${profileDir}`,
+    ];
+    const child = spawn(browserPath, args, {
+      detached: false,
+      stdio: 'ignore',
+    });
+    child.on('error', () => {
+      void shell.openExternal(authUrl);
+    });
+    return child;
+  } catch {
+    void shell.openExternal(authUrl);
+    return null;
+  }
+}
+
+function closePendingFlow(popupCloseDelayMs = 0): void {
   if (!pendingFlow) return;
   const active = pendingFlow;
   pendingFlow = null;
   clearTimeout(active.timer);
+  terminatePopupProcess(active.popupProcess, popupCloseDelayMs);
   try {
     active.server.closeAllConnections?.();
     active.server.close();
@@ -223,6 +331,13 @@ export function cancelPendingGoogleAuth(): void {
   if (!pendingFlow) return;
   const active = pendingFlow;
   active.cancel('cancelled');
+}
+
+export function disposeGoogleAuthTimers(): void {
+  if (backgroundRefreshTimer) {
+    clearInterval(backgroundRefreshTimer);
+    backgroundRefreshTimer = null;
+  }
 }
 
 async function fetchUserInfo(accessToken: string): Promise<AuthAccountInfo | undefined> {
@@ -328,7 +443,8 @@ async function exchangeCodeForTokens(params: {
 }
 
 export async function refreshAccessTokenSilently(
-  requiredScope?: string
+  requiredScope?: string,
+  forceRefresh = false
 ): Promise<{
   ok: boolean;
   accessToken?: string;
@@ -350,8 +466,8 @@ export async function refreshAccessTokenSilently(
     };
   }
 
-  // Return cached access token if it still has > 5 minutes left
-  if (tokenCache && tokenCache.expiresAt - Date.now() > TOKEN_REFRESH_MARGIN_MS) {
+  // Return cached access token if it still has > 5 minutes left (unless caller forces refresh after 401)
+  if (!forceRefresh && tokenCache && tokenCache.expiresAt - Date.now() > TOKEN_REFRESH_MARGIN_MS) {
     if (!requiredScope || tokenCache.grantedScopes.includes(requiredScope)) {
       return {
         ok: true,
@@ -450,6 +566,7 @@ export async function refreshAccessTokenSilently(
       idToken: data.id_token || existingSession.idToken,
       expiresAt,
       grantedScopes,
+      signedInAt: existingSession.signedInAt || Date.now(),
       updatedAt: Date.now(),
     });
 
@@ -481,7 +598,7 @@ export async function refreshAccessTokenSilently(
 
 export async function startGoogleOAuthLoopback(
   getMainWindow: () => BrowserWindow | null,
-  options?: { scopes?: string[]; prompt?: 'select_account' | 'consent' }
+  options?: { scopes?: string[]; prompt?: 'select_account' | 'consent' | 'consent select_account' }
 ): Promise<ElectronAuthResult> {
   const { clientId, clientSecret } = getDesktopClientConfig();
   if (!clientId) {
@@ -499,21 +616,21 @@ export async function startGoogleOAuthLoopback(
 
   const existingSession = loadAuthSession();
   const requestedScopes = sanitizeRequestedScopes(
-    mergeScopes(existingSession?.grantedScopes, options?.scopes)
+    mergeScopes(existingSession?.grantedScopes, options?.scopes || ALL_REQUIRED_SCOPES)
   );
   const codeVerifier = generateCodeVerifier();
   const codeChallenge = generateCodeChallenge(codeVerifier);
   const state = generateState();
 
   const hasRefreshToken = Boolean(existingSession?.refreshToken);
-  const promptValue = options?.prompt ?? (hasRefreshToken ? 'select_account' : 'consent');
+  const promptValue = options?.prompt ?? (hasRefreshToken ? 'select_account' : 'consent select_account');
 
   return await new Promise<ElectronAuthResult>((resolve) => {
     let settled = false;
-    const finish = (result: ElectronAuthResult) => {
+    const finish = (result: ElectronAuthResult, popupCloseDelayMs = 0) => {
       if (settled) return;
       settled = true;
-      closePendingFlow();
+      closePendingFlow(popupCloseDelayMs);
       resolve(result);
     };
 
@@ -683,30 +800,33 @@ export async function startGoogleOAuthLoopback(
           idToken: tokenData.id_token,
           expiresAt,
           grantedScopes,
+          signedInAt: existingSession?.signedInAt || Date.now(),
           updatedAt: Date.now(),
         });
 
-        // Step 5: Only NOW send success HTML, release port, bring MY WORK to foreground & return profile
+        // Step 5: Only NOW send success HTML, auto-close pop-up cleanly, bring MY WORK to foreground & return profile
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(
           buildCallbackHtml({
             success: true,
             title: 'Đăng nhập thành công!',
-            message:
-              'Bạn có thể đóng tab trình duyệt này và quay lại phần mềm MY WORK.',
+            message: 'Đang quay lại MY WORK...',
           })
         );
         focusMainWindow(getMainWindow);
-        finish({
-          ok: true,
-          success: true,
-          idToken: tokenData.id_token,
-          accessToken: tokenData.access_token,
-          expiresAt,
-          grantedScopes,
-          account,
-          user: userProfile,
-        });
+        finish(
+          {
+            ok: true,
+            success: true,
+            idToken: tokenData.id_token,
+            accessToken: tokenData.access_token,
+            expiresAt,
+            grantedScopes,
+            account,
+            user: userProfile,
+          },
+          800
+        );
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Lỗi đổi mã xác thực lấy token.';
         res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -774,10 +894,12 @@ export async function startGoogleOAuthLoopback(
         });
       }, AUTH_TIMEOUT_MS);
 
+      const popupProcess = openSnugAuthPopup(getMainWindow(), authUrl);
       pendingFlow = {
         server,
         timer,
         authUrl,
+        popupProcess,
         cancel: () => {
           finish({
             ok: false,
@@ -788,15 +910,6 @@ export async function startGoogleOAuthLoopback(
           });
         },
       };
-
-      void shell.openExternal(authUrl).catch(() => {
-        finish({
-          ok: false,
-          code: 'BROWSER_OPEN_FAILED',
-          error: 'Không thể tự động mở trình duyệt mặc định của hệ thống.',
-          grantedScopes: existingSession?.grantedScopes || [],
-        });
-      });
     });
   });
 }
@@ -857,6 +970,7 @@ export async function restoreAuthSession(): Promise<ElectronAuthResult> {
   let grantedScopes = knownScopes;
   let account: AuthAccountInfo | undefined = tokenCache?.account || session.userProfile;
 
+  let offline = false;
   // Refresh silently via refresh_token when token is missing or near expiry
   if (!accessToken && session.refreshToken) {
     const refreshed = await refreshAccessTokenSilently();
@@ -874,6 +988,9 @@ export async function restoreAuthSession(): Promise<ElectronAuthResult> {
         error: 'Phiên đăng nhập Google đã hết hạn. Vui lòng đăng nhập lại.',
         grantedScopes: [],
       };
+    } else {
+      // Offline / temporary error: NEVER auto-logout — keep user profile so user can work locally
+      offline = true;
     }
   }
 
@@ -905,6 +1022,7 @@ export async function restoreAuthSession(): Promise<ElectronAuthResult> {
   return {
     ok: true,
     success: true,
+    offline,
     user: userProfile,
     account: {
       id: userProfile.id,
@@ -961,9 +1079,9 @@ export function registerGoogleAuthIpc(getMainWindow: () => BrowserWindow | null)
 
   ipcMain.handle(
     'auth:sign-in',
-    (_evt, options?: { scopes?: string[]; prompt?: 'select_account' | 'consent' }) =>
+    (_evt, options?: { scopes?: string[]; prompt?: 'select_account' | 'consent' | 'consent select_account' }) =>
       startGoogleOAuthLoopback(getMainWindow, {
-        scopes: options?.scopes || BASE_SCOPES,
+        scopes: options?.scopes || ALL_REQUIRED_SCOPES,
         prompt: options?.prompt,
       })
   );
@@ -973,18 +1091,23 @@ export function registerGoogleAuthIpc(getMainWindow: () => BrowserWindow | null)
       ? scopes.filter((s): s is string => typeof s === 'string')
       : [];
     return startGoogleOAuthLoopback(getMainWindow, {
-      scopes: safeList,
+      scopes: safeList.length ? safeList : ALL_REQUIRED_SCOPES,
       prompt: 'consent',
     });
   });
 
   ipcMain.handle('auth:get-valid-access-token', (_evt, requiredScope?: string) =>
-    refreshAccessTokenSilently(typeof requiredScope === 'string' ? requiredScope : undefined)
+    refreshAccessTokenSilently(typeof requiredScope === 'string' ? requiredScope : undefined, false)
+  );
+
+  ipcMain.handle('auth:force-refresh-token', (_evt, requiredScope?: string) =>
+    refreshAccessTokenSilently(typeof requiredScope === 'string' ? requiredScope : undefined, true)
   );
 
   ipcMain.handle('auth:reopen-pending', async () => {
     if (pendingFlow?.authUrl) {
-      await shell.openExternal(pendingFlow.authUrl);
+      terminatePopupProcess(pendingFlow.popupProcess, 0);
+      pendingFlow.popupProcess = openSnugAuthPopup(getMainWindow(), pendingFlow.authUrl);
       return true;
     }
     return false;
@@ -993,6 +1116,16 @@ export function registerGoogleAuthIpc(getMainWindow: () => BrowserWindow | null)
   ipcMain.handle('auth:cancel-pending', () => {
     cancelPendingGoogleAuth();
   });
+
+  // Periodic silent refresh every 45 minutes while app is open
+  disposeGoogleAuthTimers();
+  backgroundRefreshTimer = setInterval(() => {
+    const session = loadAuthSession();
+    if (session?.refreshToken) {
+      void refreshAccessTokenSilently(undefined, false).catch(() => {});
+    }
+  }, BACKGROUND_REFRESH_INTERVAL_MS);
+  backgroundRefreshTimer.unref?.();
 
   ipcMain.handle('auth:sign-out', () => revokeAndSignOutGoogle());
 

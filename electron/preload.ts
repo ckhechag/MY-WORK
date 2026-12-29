@@ -42,6 +42,8 @@ const electronAPI = {
       ipcRenderer.invoke('auth:request-additional-scopes', scopes),
     getValidAccessToken: (requiredScope?: string) =>
       ipcRenderer.invoke('auth:get-valid-access-token', requiredScope),
+    forceRefreshToken: (requiredScope?: string) =>
+      ipcRenderer.invoke('auth:force-refresh-token', requiredScope),
     reopenPendingAuth: (): Promise<boolean> => ipcRenderer.invoke('auth:reopen-pending'),
     cancelPendingAuth: (): Promise<void> => ipcRenderer.invoke('auth:cancel-pending'),
     signOut: (): Promise<void> => ipcRenderer.invoke('auth:sign-out'),

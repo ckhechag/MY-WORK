@@ -15,6 +15,14 @@ import {
   signInWithGoogleScopes,
   signOutUser,
 } from './firebaseService';
+import { setDriveTokenRefresher } from './driveService';
+import { setCalendarTokenRefresher } from './calendarService';
+
+export const ALL_REQUIRED_SCOPES = [
+  ...BASE_SCOPES,
+  DRIVE_FILE_SCOPE,
+  CALENDAR_EVENTS_SCOPE,
+];
 
 export { BASE_SCOPES, DRIVE_FILE_SCOPE, CALENDAR_EVENTS_SCOPE };
 
@@ -91,16 +99,26 @@ async function tryBridgeFirebase(
 }
 
 /**
- * Step 1: Basic Sign-In (openid email profile ONLY).
- * - Electron (.exe): RFC 8252 System Browser + Loopback (127.0.0.1:0) + PKCE S256
- *   -> Immediately signs user in with Google profile, then syncs Firebase non-blockingly.
+ * 1-tap full Sign-In (openid, email, profile, drive.file, calendar.events).
+ * - Electron (.exe): RFC 8252 snug Edge/Chrome popup + Loopback (127.0.0.1:0) + PKCE S256
+ *   Requests offline refresh_token when not yet saved so user stays signed in until explicit logout.
  * - Web: Firebase Auth signInWithPopup (GoogleAuthProvider)
  */
 export async function signInWithGoogleDualMode(): Promise<DualAuthResult> {
   if (isElectronAuthAvailable() && window.electronAPI) {
+    let promptMode: 'select_account' | 'consent select_account' = 'consent select_account';
+    try {
+      const status = await window.electronAPI.auth.getAuthStatus();
+      if (status.hasRefreshToken) {
+        promptMode = 'select_account';
+      }
+    } catch {
+      promptMode = 'consent select_account';
+    }
+
     const res = await window.electronAPI.auth.signIn({
-      scopes: BASE_SCOPES,
-      prompt: 'select_account',
+      scopes: ALL_REQUIRED_SCOPES,
+      prompt: promptMode,
     });
 
     if (!res.ok && !res.success) {
@@ -132,8 +150,8 @@ export async function signInWithGoogleDualMode(): Promise<DualAuthResult> {
     };
   }
 
-  // Standard Web flow (basic scopes only)
-  const webRes = await signInWithGoogleScopes(BASE_SCOPES, 'select_account');
+  // Standard Web flow with all required scopes once
+  const webRes = await signInWithGoogleScopes(ALL_REQUIRED_SCOPES, 'select_account');
   return { ...webRes, firebaseSynced: true };
 }
 
@@ -241,8 +259,35 @@ export async function getValidGoogleAccessToken(
 }
 
 /**
+ * Forces a fresh access token via Electron refresh_token (used for transparent 401 retry).
+ */
+export async function forceRefreshGoogleAccessToken(
+  requiredScope?: string
+): Promise<string | null> {
+  if (isElectronAuthAvailable() && window.electronAPI?.auth.forceRefreshToken) {
+    try {
+      const refreshed = await window.electronAPI.auth.forceRefreshToken(requiredScope);
+      if (refreshed.grantedScopes?.length) {
+        setGrantedScopes(refreshed.grantedScopes);
+      }
+      if (refreshed.ok && refreshed.accessToken) {
+        setAccessToken(refreshed.accessToken);
+        return refreshed.accessToken;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+// Register automatic transparent 401 retry refreshers for Drive & Calendar
+setDriveTokenRefresher(() => forceRefreshGoogleAccessToken(DRIVE_FILE_SCOPE));
+setCalendarTokenRefresher(() => forceRefreshGoogleAccessToken(CALENDAR_EVENTS_SCOPE));
+
+/**
  * Restores Electron encrypted OAuth session (profile + access token + scopes) on app boot
- * without opening a browser window.
+ * without opening a browser window. Never logs out when offline.
  */
 export async function restoreDesktopAuthSilently(): Promise<{
   isSignedIn: boolean;
@@ -253,6 +298,7 @@ export async function restoreDesktopAuthSilently(): Promise<{
   hasCalendarAccess: boolean;
   firebaseSynced: boolean;
   secureStorageAvailable: boolean;
+  offline?: boolean;
 }> {
   if (!isElectronAuthAvailable() || !window.electronAPI) {
     const scopes = getGrantedScopes();
@@ -265,6 +311,7 @@ export async function restoreDesktopAuthSilently(): Promise<{
       hasCalendarAccess: Boolean(getAccessToken() && scopes.includes(CALENDAR_EVENTS_SCOPE)),
       firebaseSynced: isFirebaseEnabled,
       secureStorageAvailable: false,
+      offline: false,
     };
   }
 
@@ -281,6 +328,7 @@ export async function restoreDesktopAuthSilently(): Promise<{
       hasCalendarAccess: false,
       firebaseSynced: false,
       secureStorageAvailable: status.secureStorageAvailable,
+      offline: false,
     };
   }
 
@@ -312,6 +360,7 @@ export async function restoreDesktopAuthSilently(): Promise<{
     hasCalendarAccess,
     firebaseSynced,
     secureStorageAvailable: status.secureStorageAvailable,
+    offline: Boolean(restored.offline),
   };
 }
 

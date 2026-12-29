@@ -19,6 +19,7 @@ export interface StoredAuthSession {
   accountEmail?: string;
   accountName?: string;
   accountPicture?: string;
+  signedInAt?: number;
   updatedAt: number;
 }
 
@@ -67,6 +68,7 @@ export function saveAuthSession(session: StoredAuthSession): void {
     accountEmail: session.userProfile?.email || session.accountEmail,
     accountName: session.userProfile?.name || session.accountName,
     accountPicture: session.userProfile?.picture || session.accountPicture,
+    signedInAt: typeof session.signedInAt === 'number' ? session.signedInAt : Date.now(),
     updatedAt: Date.now(),
   };
 
@@ -148,6 +150,7 @@ export function loadAuthSession(): StoredAuthSession | null {
       accountEmail: userProfile?.email || (typeof parsed.accountEmail === 'string' ? parsed.accountEmail : undefined),
       accountName: userProfile?.name || (typeof parsed.accountName === 'string' ? parsed.accountName : undefined),
       accountPicture: userProfile?.picture || (typeof parsed.accountPicture === 'string' ? parsed.accountPicture : undefined),
+      signedInAt: typeof parsed.signedInAt === 'number' ? parsed.signedInAt : (typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now()),
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
     };
   } catch {
