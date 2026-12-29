@@ -9,8 +9,6 @@ import {
   Trash2,
   Eye,
   FileDown,
-  FileSpreadsheet,
-  FileText,
   ExternalLink,
   X,
   Upload,
@@ -48,7 +46,7 @@ import {
   safeFormatDate,
   sortTasksByStatusAndDate,
 } from '../utils/dateUtils';
-import { exportTasksCSV, exportTasksDocx, exportTasksTxt } from '../utils/wordExport';
+import { exportTasksDocx } from '../utils/wordExport';
 import { driveService } from '../services/driveService';
 import { calendarService } from '../services/calendarService';
 import { FileIcon } from './FileIcon';
@@ -432,25 +430,6 @@ export const TaskManagement: React.FC<TaskManagementProps> = ({
                 >
                   {isExporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileDown className="w-4 h-4" />}
                   Xuất báo cáo công việc
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => exportTasksCSV(sortedTasks)}
-                  title="Xuất CSV (mở đúng tiếng Việt trong Excel)"
-                  className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-emerald-50 hover:text-emerald-700 text-slate-600 text-xs font-semibold transition-colors"
-                >
-                  <FileSpreadsheet className="w-4 h-4" />
-                  CSV
-                </button>
-                <button
-                  type="button"
-                  onClick={() => exportTasksTxt(sortedTasks)}
-                  title="Xuất file văn bản (.txt)"
-                  className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 text-xs font-semibold transition-colors"
-                >
-                  <FileText className="w-4 h-4" />
-                  TXT
                 </button>
               </div>
             </div>

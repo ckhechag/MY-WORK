@@ -6,7 +6,6 @@ import {
   CheckSquare,
   FileText,
   LogOut,
-  HardDrive,
   X,
   CheckCircle2,
   AlertCircle,
@@ -729,26 +728,6 @@ function MyWorkApp() {
 
           {isAuthenticated ? (
             <div className="flex items-center gap-2.5">
-              <button
-                type="button"
-                onClick={() => setShowPrivacyModal(true)}
-                className={`hidden sm:inline-flex items-center gap-1.5 text-xs font-semibold px-2 xl:px-2.5 py-1.5 xl:py-1 rounded-lg border transition-colors cursor-pointer shrink-0 ${
-                  hasDriveToken
-                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
-                    : 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
-                }`}
-                title={
-                  hasDriveToken
-                    ? 'Đã kết nối Google Drive — Nhấn để quản lý quyền'
-                    : 'Nhấn để cấp quyền Google Drive (drive.file)'
-                }
-              >
-                <HardDrive className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden xl:inline whitespace-nowrap">
-                  {hasDriveToken ? 'Drive đã kết nối' : 'Drive chưa cấp quyền'}
-                </span>
-              </button>
-
               <button
                 type="button"
                 onClick={() => setShowPrivacyModal(true)}
