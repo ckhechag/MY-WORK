@@ -16,6 +16,10 @@ import {
   setupAutoUpdater,
   triggerCheckForUpdates,
 } from './updater';
+import {
+  cancelPendingGoogleAuth,
+  registerGoogleAuthIpc,
+} from './googleAuth';
 
 interface WindowState {
   x?: number;
@@ -353,6 +357,7 @@ if (!gotTheLock) {
 
   app.whenReady().then(() => {
     registerIpcHandlers();
+    registerGoogleAuthIpc(() => mainWindow);
     createMainWindow();
     createTray();
     applyGlobalShortcut(isShortcutEnabled);
@@ -370,6 +375,7 @@ if (!gotTheLock) {
 
   app.on('will-quit', () => {
     globalShortcut.unregisterAll();
+    cancelPendingGoogleAuth();
     disposeAutoUpdater();
   });
 

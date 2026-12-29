@@ -35,6 +35,18 @@ const electronAPI = {
       return () => ipcRenderer.removeListener('updater:status', handler);
     },
   },
+  auth: {
+    signIn: (options?: { scopes?: string[]; prompt?: 'select_account' | 'consent' }) =>
+      ipcRenderer.invoke('auth:sign-in', options),
+    requestAdditionalScopes: (scopes: string[]) =>
+      ipcRenderer.invoke('auth:request-additional-scopes', scopes),
+    getValidAccessToken: (requiredScope?: string) =>
+      ipcRenderer.invoke('auth:get-valid-access-token', requiredScope),
+    reopenPendingAuth: (): Promise<boolean> => ipcRenderer.invoke('auth:reopen-pending'),
+    cancelPendingAuth: (): Promise<void> => ipcRenderer.invoke('auth:cancel-pending'),
+    signOut: (): Promise<void> => ipcRenderer.invoke('auth:sign-out'),
+    getAuthStatus: () => ipcRenderer.invoke('auth:get-status'),
+  },
 };
 
 contextBridge.exposeInMainWorld('electronAPI', electronAPI);

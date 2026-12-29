@@ -2,6 +2,7 @@ import { initializeApp } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
+  signInWithCredential,
   signInWithPopup,
   signOut,
   onAuthStateChanged,
@@ -57,33 +58,64 @@ export const db = dbId ? getFirestore(app, dbId) : getFirestore(app);
 export const auth = getAuth(app);
 export const isFirebaseEnabled = Boolean(firebaseConfig.projectId && firebaseConfig.apiKey);
 
-// Workspace OAuth scopes (least privilege)
-export const WORKSPACE_SCOPES = [
-  'https://www.googleapis.com/auth/drive.file',
-  'https://www.googleapis.com/auth/calendar.events',
-];
+// Least-privilege & Incremental Authorization scopes
+export const BASE_SCOPES = ['openid', 'email', 'profile'];
+export const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+export const CALENDAR_EVENTS_SCOPE = 'https://www.googleapis.com/auth/calendar.events';
+export const WORKSPACE_SCOPES = [DRIVE_FILE_SCOPE, CALENDAR_EVENTS_SCOPE];
 
-function createGoogleProvider(promptSelect = false): GoogleAuthProvider {
+function createGoogleProvider(
+  scopes: string[] = BASE_SCOPES,
+  promptMode: 'select_account' | 'consent' | 'none' = 'select_account'
+): GoogleAuthProvider {
   const provider = new GoogleAuthProvider();
-  for (const scope of WORKSPACE_SCOPES) {
+  const uniqueScopes = Array.from(
+    new Set([...BASE_SCOPES, ...scopes.filter((s) => s !== 'https://www.googleapis.com/auth/drive')])
+  );
+  for (const scope of uniqueScopes) {
+    if (scope === 'openid' || scope === 'email' || scope === 'profile') continue;
     provider.addScope(scope);
   }
-  if (promptSelect) {
-    provider.setCustomParameters({ prompt: 'consent select_account' });
+  const params: Record<string, string> = {
+    include_granted_scopes: 'true',
+  };
+  if (promptMode === 'consent') {
+    params.prompt = 'consent select_account';
+  } else if (promptMode === 'select_account') {
+    params.prompt = 'select_account';
   }
+  provider.setCustomParameters(params);
   return provider;
 }
 
-// Access token kept strictly in memory (never in localStorage/sessionStorage)
+// Access token & granted scopes kept strictly in memory (never in localStorage/sessionStorage)
 let cachedAccessToken: string | null = null;
+let cachedGrantedScopes: string[] = [];
 let isSigningIn = false;
 
 export function getAccessToken(): string | null {
   return cachedAccessToken;
 }
 
+export function getGrantedScopes(): string[] {
+  return [...cachedGrantedScopes];
+}
+
+export function setGrantedScopes(scopes: string[]): void {
+  cachedGrantedScopes = Array.from(new Set(scopes.filter(Boolean)));
+}
+
+export function hasGrantedScope(scope: string): boolean {
+  return cachedGrantedScopes.includes(scope);
+}
+
 export function clearAccessToken(): void {
   cachedAccessToken = null;
+}
+
+export function clearSessionMemory(): void {
+  cachedAccessToken = null;
+  cachedGrantedScopes = [];
 }
 
 export function setAccessToken(token: string | null): void {
@@ -155,24 +187,82 @@ export function subscribeToAuth(
 }
 
 /**
- * Interactive Google Sign-In + Workspace Drive/Calendar authorization.
+ * Interactive Web Google Sign-In (basic scopes only: openid email profile).
  * Must be triggered by a user gesture (click).
  */
 export async function signInWithGoogle(forceConsent = false): Promise<{
   user: User;
   accessToken: string | null;
+  grantedScopes: string[];
+}> {
+  return signInWithGoogleScopes(
+    BASE_SCOPES,
+    forceConsent ? 'consent' : 'select_account'
+  );
+}
+
+/**
+ * Incremental Authorization for Web Google Sign-In using include_granted_scopes=true.
+ */
+export async function signInWithGoogleScopes(
+  requestedScopes: string[] = BASE_SCOPES,
+  promptMode: 'select_account' | 'consent' = 'select_account'
+): Promise<{
+  user: User;
+  accessToken: string | null;
+  grantedScopes: string[];
 }> {
   isSigningIn = true;
   try {
-    const provider = createGoogleProvider(forceConsent);
+    const mergedRequest = Array.from(new Set([...BASE_SCOPES, ...cachedGrantedScopes, ...requestedScopes]));
+    const provider = createGoogleProvider(mergedRequest, promptMode);
     const result = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (credential?.accessToken) {
       cachedAccessToken = credential.accessToken;
     }
+    const nextScopes = Array.from(new Set([...cachedGrantedScopes, ...mergedRequest]));
+    cachedGrantedScopes = nextScopes;
     return {
       user: mapFirebaseUser(result.user, cachedAccessToken),
       accessToken: cachedAccessToken,
+      grantedScopes: [...nextScopes],
+    };
+  } finally {
+    isSigningIn = false;
+  }
+}
+
+/**
+ * Bridges tokens obtained via Electron RFC 8252 Loopback + PKCE flow into Firebase Auth.
+ * Ensures auth.currentUser.uid matches Firestore security rules 100%.
+ */
+export async function signInWithGoogleCredential(
+  idToken?: string,
+  accessToken?: string,
+  grantedScopes?: string[]
+): Promise<{
+  user: User;
+  accessToken: string | null;
+  grantedScopes: string[];
+}> {
+  isSigningIn = true;
+  try {
+    if (!idToken && !accessToken) {
+      throw new Error('Thiếu mã xác thực Google (id_token / access_token).');
+    }
+    const credential = GoogleAuthProvider.credential(idToken || null, accessToken || null);
+    const result = await signInWithCredential(auth, credential);
+    if (accessToken) {
+      cachedAccessToken = accessToken;
+    }
+    if (grantedScopes && grantedScopes.length > 0) {
+      setGrantedScopes([...cachedGrantedScopes, ...grantedScopes]);
+    }
+    return {
+      user: mapFirebaseUser(result.user, cachedAccessToken),
+      accessToken: cachedAccessToken,
+      grantedScopes: getGrantedScopes(),
     };
   } finally {
     isSigningIn = false;
@@ -180,7 +270,7 @@ export async function signInWithGoogle(forceConsent = false): Promise<{
 }
 
 export async function signOutUser(): Promise<void> {
-  cachedAccessToken = null;
+  clearSessionMemory();
   await signOut(auth);
 }
 

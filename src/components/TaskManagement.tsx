@@ -57,7 +57,7 @@ interface TaskManagementProps {
   user: User;
   tasks: Task[];
   hasDriveToken: boolean;
-  onRequestDriveAccess: (interactive: boolean) => Promise<string | null>;
+  onRequestDriveAccess: (interactive: boolean, requiredScope?: string) => Promise<string | null>;
   onSaveTask: (task: Task, isNew: boolean) => Promise<Task>;
   onDeleteTasks: (taskIds: string[]) => Promise<void>;
   onBackHome: () => void;
@@ -929,7 +929,7 @@ export const TaskManagement: React.FC<TaskManagementProps> = ({
 interface CreateTaskModalProps {
   user: User;
   hasDriveToken: boolean;
-  onRequestDriveAccess: (interactive: boolean) => Promise<string | null>;
+  onRequestDriveAccess: (interactive: boolean, requiredScope?: string) => Promise<string | null>;
   onSave: (task: Task) => Promise<void>;
   onClose: () => void;
   onNotify: (msg: string, type?: 'success' | 'error' | 'info') => void;
@@ -1049,8 +1049,8 @@ const CreateTaskModal: React.FC<CreateTaskModalProps> = ({
       if (syncToCalendar) {
         setStatusMsg('Đang đồng bộ sang Google Lịch...');
         try {
-          let calToken = await onRequestDriveAccess(false);
-          if (!calToken) calToken = await onRequestDriveAccess(true);
+          let calToken = await onRequestDriveAccess(false, 'https://www.googleapis.com/auth/calendar.events');
+          if (!calToken) calToken = await onRequestDriveAccess(true, 'https://www.googleapis.com/auth/calendar.events');
           if (calToken) {
             try {
               await calendarService.createEvent(calToken, taskObj);
@@ -1058,7 +1058,7 @@ const CreateTaskModal: React.FC<CreateTaskModalProps> = ({
             } catch (calErr) {
               const status = (calErr as Error & { status?: number }).status;
               if (status === 401) {
-                const retryToken = await onRequestDriveAccess(true);
+                const retryToken = await onRequestDriveAccess(true, 'https://www.googleapis.com/auth/calendar.events');
                 if (retryToken) {
                   await calendarService.createEvent(retryToken, taskObj);
                   onNotify('Đã đồng bộ sự kiện sang Google Lịch!', 'success');

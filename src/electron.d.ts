@@ -21,6 +21,44 @@ export interface UpdaterStatusPayload {
   releasesUrl?: string;
 }
 
+export interface ElectronAuthAccount {
+  email?: string;
+  name?: string;
+  picture?: string;
+}
+
+export interface ElectronAuthResult {
+  ok: boolean;
+  cancelled?: boolean;
+  error?: string;
+  code?: string;
+  idToken?: string;
+  accessToken?: string;
+  expiresAt?: number;
+  grantedScopes: string[];
+  account?: ElectronAuthAccount;
+}
+
+export interface ElectronRefreshResult {
+  ok: boolean;
+  accessToken?: string;
+  idToken?: string;
+  expiresAt?: number;
+  grantedScopes: string[];
+  account?: ElectronAuthAccount;
+  error?: string;
+}
+
+export interface ElectronAuthStatus {
+  isSignedIn: boolean;
+  hasRefreshToken: boolean;
+  grantedScopes: string[];
+  expiresAt: number | null;
+  account?: ElectronAuthAccount;
+  isConfigured: boolean;
+  secureStorageAvailable: boolean;
+}
+
 export interface ElectronAPI {
   isElectron: boolean;
   platform: string;
@@ -45,6 +83,18 @@ export interface ElectronAPI {
     setAutoDownload: (enabled: boolean) => Promise<boolean>;
     getAutoDownload: () => Promise<boolean>;
     onStatus: (callback: (payload: UpdaterStatusPayload) => void) => () => void;
+  };
+  auth: {
+    signIn: (options?: {
+      scopes?: string[];
+      prompt?: 'select_account' | 'consent';
+    }) => Promise<ElectronAuthResult>;
+    requestAdditionalScopes: (scopes: string[]) => Promise<ElectronAuthResult>;
+    getValidAccessToken: (requiredScope?: string) => Promise<ElectronRefreshResult>;
+    reopenPendingAuth: () => Promise<boolean>;
+    cancelPendingAuth: () => Promise<void>;
+    signOut: () => Promise<void>;
+    getAuthStatus: () => Promise<ElectronAuthStatus>;
   };
 }
 

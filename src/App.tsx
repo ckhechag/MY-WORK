@@ -22,22 +22,33 @@ import {
   clearAccessToken,
   deleteOfficialDocumentRecord,
   deleteTaskRecord,
-  getAccessToken,
+  getGrantedScopes,
   loadOfficialDocuments,
   loadTasks,
   logUserActivity,
   saveOfficialDocument,
   saveTask,
-  signInWithGoogle,
-  signOutUser,
   subscribeToAuth,
 } from './services/firebaseService';
+import {
+  CALENDAR_EVENTS_SCOPE,
+  DRIVE_FILE_SCOPE,
+  DualAuthError,
+  cancelPendingDesktopAuth,
+  getValidGoogleAccessToken,
+  reopenPendingDesktopAuth,
+  requestAdditionalGoogleScopes,
+  restoreDesktopAuthSilently,
+  signInWithGoogleDualMode,
+  signOutGoogleDualMode,
+} from './services/authService';
 import { driveService } from './services/driveService';
 import { VietnameseCalendar } from './components/VietnameseCalendar';
 import { KhmerCalendar } from './components/KhmerCalendar';
 import { TaskManagement } from './components/TaskManagement';
 import { OfficialDocumentManagement } from './components/OfficialDocumentManagement';
 import { UpdateModal } from './components/UpdateModal';
+import { GoogleAuthWaitingModal, GooglePrivacyModal } from './components/GoogleAuthModals';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { UpdaterStatusPayload } from './electron';
 
@@ -93,7 +104,10 @@ function MyWorkApp() {
   const [user, setUser] = useState<User>(GUEST_USER);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [hasDriveToken, setHasDriveToken] = useState(false);
+  const [grantedScopes, setGrantedScopes] = useState<string[]>([]);
   const [isSigningIn, setIsSigningIn] = useState(false);
+  const [showAuthWaiting, setShowAuthWaiting] = useState(false);
+  const [showPrivacyModal, setShowPrivacyModal] = useState(false);
 
   const isElectron = Boolean(window.electronAPI?.isElectron);
   const isWindowsElectron = isElectron && window.electronAPI?.platform === 'win32';
@@ -159,19 +173,36 @@ function MyWorkApp() {
     return () => driveService.setDriveTokenInvalidHandler(null);
   }, [notify]);
 
-  // Subscribe to Firebase Auth state
+  // Subscribe to Firebase Auth state & silently restore Electron encrypted OAuth session
   useEffect(() => {
     const unsubscribe = subscribeToAuth((fbUser, tokenActive) => {
       if (fbUser) {
         setUser(fbUser);
         setIsAuthenticated(true);
-        setHasDriveToken(tokenActive);
+        const scopes = getGrantedScopes();
+        setGrantedScopes(scopes);
+        setHasDriveToken(tokenActive && scopes.includes(DRIVE_FILE_SCOPE));
       } else {
         setUser(GUEST_USER);
         setIsAuthenticated(false);
         setHasDriveToken(false);
+        setGrantedScopes([]);
       }
     });
+
+    if (window.electronAPI?.auth) {
+      void restoreDesktopAuthSilently()
+        .then((restored) => {
+          if (restored.grantedScopes.length > 0) {
+            setGrantedScopes(restored.grantedScopes);
+          }
+          if (restored.hasDriveAccess) {
+            setHasDriveToken(true);
+          }
+        })
+        .catch(() => {});
+    }
+
     return unsubscribe;
   }, []);
 
@@ -194,18 +225,14 @@ function MyWorkApp() {
     };
   }, [user.id]);
 
-  const handleGoogleSignIn = async (forceConsent = false): Promise<string | null> => {
-    if (isSigningIn) return null;
-    setIsSigningIn(true);
-    try {
-      const result = await signInWithGoogle(forceConsent);
-      setUser(result.user);
-      setIsAuthenticated(true);
-      setHasDriveToken(Boolean(result.accessToken));
-      void logUserActivity(result.user, 'Đăng nhập Google', 'auth', result.user.email);
-      notify(`Đã đăng nhập thành công: ${result.user.name}`, 'success');
-      return result.accessToken;
-    } catch (err) {
+  const handleAuthError = useCallback(
+    (err: unknown) => {
+      const dual = err as Partial<DualAuthError>;
+      if (dual?.cancelled) {
+        notify(dual.message || 'Bạn đã hủy đăng nhập Google.', 'info');
+        return;
+      }
+
       const code =
         typeof err === 'object' && err !== null && 'code' in err
           ? String((err as { code?: unknown }).code || '')
@@ -213,15 +240,15 @@ function MyWorkApp() {
 
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         notify('Bạn đã đóng cửa sổ đăng nhập Google trước khi hoàn tất.', 'info');
-        return null;
+        return;
       }
 
       if (code === 'auth/popup-blocked') {
         notify(
-          'Trình duyệt đã chặn cửa sổ bật lên đăng nhập Google. Vui lòng cho phép pop-up cho trang này rồi thử lại.',
+          'Trình duyệt đã chặn cửa sổ bật lên đăng nhập Google. Vui lòng cho phép pop-up rồi thử lại.',
           'error'
         );
-        return null;
+        return;
       }
 
       if (code === 'auth/unauthorized-domain') {
@@ -229,47 +256,147 @@ function MyWorkApp() {
           'Tên miền hiện tại chưa được cấp phép trong Firebase Authentication (Authorized domains).',
           'error'
         );
-        return null;
+        return;
       }
 
       if (code === 'auth/network-request-failed') {
         notify('Không thể kết nối máy chủ Google. Vui lòng kiểm tra kết nối mạng.', 'error');
-        return null;
+        return;
       }
 
-      if (isElectron) {
+      if (dual?.code === 'NOT_CONFIGURED') {
         notify(
-          'Google không cho phép đăng nhập OAuth trực tiếp trong cửa sổ nhúng (lỗi 403 disallowed_useragent). Bạn vẫn dùng đầy đủ cục bộ trên Desktop, hoặc mở bản web trên trình duyệt để đồng bộ Google Drive/Calendar.',
-          'info'
+          dual.message ||
+            'Chưa cấu hình GOOGLE_DESKTOP_CLIENT_ID trong .env. Xem HUONG_DAN_DANG_NHAP_GOOGLE_CHUAN.md.',
+          'error'
         );
-      } else {
-        console.error('Lỗi đăng nhập Google:', err);
-        notify('Không thể đăng nhập Google lúc này. Vui lòng thử lại sau.', 'error');
+        return;
       }
+
+      if (dual?.message) {
+        notify(dual.message, 'error');
+        return;
+      }
+
+      console.error('Lỗi đăng nhập Google:', err);
+      notify('Không thể đăng nhập Google lúc này. Vui lòng thử lại sau.', 'error');
+    },
+    [notify]
+  );
+
+  const handleGoogleSignIn = useCallback(async (): Promise<string | null> => {
+    if (isSigningIn) return null;
+    setIsSigningIn(true);
+    if (isElectron) setShowAuthWaiting(true);
+    try {
+      const result = await signInWithGoogleDualMode();
+      setUser(result.user);
+      setIsAuthenticated(true);
+      setGrantedScopes(result.grantedScopes);
+      setHasDriveToken(Boolean(result.accessToken && result.grantedScopes.includes(DRIVE_FILE_SCOPE)));
+      void logUserActivity(result.user, 'Đăng nhập Google', 'auth', result.user.email);
+      notify(`Đã đăng nhập thành công: ${result.user.name}`, 'success');
+      return result.accessToken;
+    } catch (err) {
+      handleAuthError(err);
       return null;
     } finally {
+      setShowAuthWaiting(false);
       setIsSigningIn(false);
     }
-  };
+  }, [handleAuthError, isElectron, isSigningIn, notify]);
+
+  const handleRequestScope = useCallback(
+    async (scope: string): Promise<string | null> => {
+      if (isSigningIn) return null;
+      setIsSigningIn(true);
+      if (isElectron) setShowAuthWaiting(true);
+      try {
+        const result = await requestAdditionalGoogleScopes([scope]);
+        setUser(result.user);
+        setIsAuthenticated(true);
+        setGrantedScopes(result.grantedScopes);
+        if (result.grantedScopes.includes(DRIVE_FILE_SCOPE) && result.accessToken) {
+          setHasDriveToken(true);
+        }
+        const label =
+          scope === DRIVE_FILE_SCOPE
+            ? 'Google Drive (drive.file)'
+            : scope === CALENDAR_EVENTS_SCOPE
+            ? 'Google Lịch (calendar.events)'
+            : scope;
+        notify(`Đã kết nối thành công ${label}!`, 'success');
+        return result.accessToken;
+      } catch (err) {
+        handleAuthError(err);
+        return null;
+      } finally {
+        setShowAuthWaiting(false);
+        setIsSigningIn(false);
+      }
+    },
+    [handleAuthError, isElectron, isSigningIn, notify]
+  );
 
   const handleRequestDriveAccess = useCallback(
-    async (interactive: boolean): Promise<string | null> => {
-      const existing = getAccessToken();
-      if (existing) return existing;
-      if (!interactive) return null;
-      return await handleGoogleSignIn(true);
+    async (interactive: boolean, requiredScope: string = DRIVE_FILE_SCOPE): Promise<string | null> => {
+      try {
+        // Always attempt silent token refresh first without flashing the browser waiting modal
+        const silent = await getValidGoogleAccessToken(requiredScope, false);
+        if (silent.grantedScopes.length > 0) {
+          setGrantedScopes(silent.grantedScopes);
+        }
+        if (silent.accessToken) {
+          if (requiredScope === DRIVE_FILE_SCOPE) {
+            setHasDriveToken(true);
+          }
+          return silent.accessToken;
+        }
+        if (!interactive) return null;
+
+        if (isElectron) setShowAuthWaiting(true);
+        const granted = await getValidGoogleAccessToken(requiredScope, true);
+        if (granted.grantedScopes.length > 0) {
+          setGrantedScopes(granted.grantedScopes);
+        }
+        if (requiredScope === DRIVE_FILE_SCOPE && granted.accessToken) {
+          setHasDriveToken(true);
+        }
+        return granted.accessToken;
+      } catch (err) {
+        handleAuthError(err);
+        return null;
+      } finally {
+        if (isElectron) setShowAuthWaiting(false);
+      }
     },
-    []
+    [handleAuthError, isElectron]
   );
+
+  const handleCancelPendingAuth = useCallback(async () => {
+    setShowAuthWaiting(false);
+    setIsSigningIn(false);
+    await cancelPendingDesktopAuth();
+    notify('Đã hủy phiên đăng nhập Google.', 'info');
+  }, [notify]);
+
+  const handleReopenPendingAuth = useCallback(async () => {
+    const ok = await reopenPendingDesktopAuth();
+    if (!ok) {
+      notify('Không tìm thấy phiên đăng nhập đang chờ.', 'info');
+    }
+  }, [notify]);
 
   const handleSignOut = async () => {
     try {
-      void logUserActivity(user, 'Đăng xuất', 'auth');
-      await signOutUser();
+      void logUserActivity(user, 'Đăng xuất & thu hồi token', 'auth');
+      await signOutGoogleDualMode();
       setUser(GUEST_USER);
       setIsAuthenticated(false);
       setHasDriveToken(false);
-      notify('Đã đăng xuất tài khoản Google.', 'info');
+      setGrantedScopes([]);
+      setShowPrivacyModal(false);
+      notify('Đã ngắt kết nối và đăng xuất tài khoản Google an toàn.', 'info');
     } catch {
       notify('Không thể đăng xuất lúc này.', 'error');
     }
@@ -558,7 +685,12 @@ function MyWorkApp() {
                 <span className="whitespace-nowrap">{hasDriveToken ? 'Drive đã kết nối' : 'Drive chưa cấp quyền'}</span>
               </div>
 
-              <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowPrivacyModal(true)}
+                title="Quyền riêng tư & Kết nối Google"
+                className="flex items-center gap-2 px-1.5 py-1 rounded-lg hover:bg-slate-100 transition-colors text-left"
+              >
                 {user.picture ? (
                   <img
                     src={user.picture}
@@ -579,12 +711,12 @@ function MyWorkApp() {
                     {user.email}
                   </p>
                 </div>
-              </div>
+              </button>
 
               <button
                 type="button"
                 onClick={handleSignOut}
-                title="Đăng xuất"
+                title="Ngắt kết nối & Đăng xuất an toàn"
                 className="p-2 rounded-lg text-slate-500 hover:text-[#C1272D] hover:bg-red-50 transition-colors shrink-0"
               >
                 <LogOut className="w-4 h-4" />
@@ -594,11 +726,11 @@ function MyWorkApp() {
             <button
               type="button"
               disabled={isSigningIn}
-              onClick={() => handleGoogleSignIn(false)}
+              onClick={() => void handleGoogleSignIn()}
               className="gsi-material-button text-xs sm:text-sm py-1.5 px-3"
             >
               <GoogleLogoSvg />
-              <span className="hidden sm:inline">Đăng nhập Google</span>
+              <span className="hidden sm:inline">Đăng nhập bằng Google</span>
               <span className="sm:hidden">Đăng nhập</span>
             </button>
           )}
@@ -807,6 +939,30 @@ function MyWorkApp() {
             onCheck={handleCheckUpdates}
             onDownload={handleDownloadUpdate}
             onInstall={handleInstallUpdate}
+          />
+        )}
+      </AnimatePresence>
+      {/* Electron System Browser OAuth Waiting Modal */}
+      <AnimatePresence>
+        {showAuthWaiting && (
+          <GoogleAuthWaitingModal
+            onReopen={() => void handleReopenPendingAuth()}
+            onCancel={() => void handleCancelPendingAuth()}
+          />
+        )}
+      </AnimatePresence>
+
+      {/* Google Privacy & Incremental Scope Modal */}
+      <AnimatePresence>
+        {showPrivacyModal && isAuthenticated && (
+          <GooglePrivacyModal
+            user={user}
+            grantedScopes={grantedScopes}
+            isElectron={isElectron}
+            isBusy={isSigningIn}
+            onClose={() => setShowPrivacyModal(false)}
+            onRequestScope={(scope) => void handleRequestScope(scope)}
+            onSignOut={() => void handleSignOut()}
           />
         )}
       </AnimatePresence>
