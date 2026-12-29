@@ -92,6 +92,7 @@
     "motion": "^15.0.3",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
+    "react-is": "^19.0.0",
     "recharts": "^3.11.3"
   },
   "devDependencies": {
