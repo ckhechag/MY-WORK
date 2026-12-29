@@ -34,6 +34,24 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Electron Windows TitleBar drag support */
+:root {
+  --doc-sticky-top: 64px;
+}
+
+.windows-electron {
+  --doc-sticky-top: 104px;
+}
+
+.app-drag-region {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
 /* Official Google Sign-In Button Styling */
 .gsi-material-button {
   display: inline-flex;

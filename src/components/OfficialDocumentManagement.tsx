@@ -195,7 +195,7 @@ export const OfficialDocumentManagement: React.FC<OfficialDocumentManagementProp
   return (
     <div className="space-y-5">
       {/* Sticky Top Header */}
-      <div className="sticky top-[64px] z-20 bg-white/95 backdrop-blur-sm border border-slate-200 rounded-2xl px-4 sm:px-6 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div className="sticky top-[var(--doc-sticky-top,64px)] z-20 bg-white/95 backdrop-blur-sm border border-slate-200 rounded-2xl px-4 sm:px-6 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="flex items-center gap-3 min-w-0">
           <button
             type="button"

@@ -1,0 +1,63 @@
+name: Release MY WORK Windows EXE
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      release_note:
+        description: 'Ghi chú phiên bản (tùy chọn)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build & Publish NSIS Installer (.exe)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify Khmer Chankitek calendar accuracy
+        run: npm run verify:khmer
+
+      - name: Type-check web and Electron code
+        run: npm run typecheck
+
+      - name: Build Vite web app & Electron main/preload
+        run: npm run build
+
+      - name: Build & publish Windows installer (.exe) to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            npx electron-builder --win --publish always
+          } else {
+            npx electron-builder --win --publish never
+          }
+
+      - name: Upload installer artifacts (14 days retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: my-work-windows-installer
+          path: |
+            release/*.exe
+            release/*.blockmap
+            release/latest.yml
+          retention-days: 14
+          if-no-files-found: error

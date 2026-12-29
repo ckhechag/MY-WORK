@@ -12,6 +12,10 @@ import {
   CheckCircle2,
   AlertCircle,
   Info,
+  Pin,
+  PinOff,
+  RefreshCw,
+  Download,
 } from 'lucide-react';
 import { AppModule, OfficialDocument, Task, User } from './types';
 import {
@@ -33,7 +37,9 @@ import { VietnameseCalendar } from './components/VietnameseCalendar';
 import { KhmerCalendar } from './components/KhmerCalendar';
 import { TaskManagement } from './components/TaskManagement';
 import { OfficialDocumentManagement } from './components/OfficialDocumentManagement';
+import { UpdateModal } from './components/UpdateModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { UpdaterStatusPayload } from './electron';
 
 const GUEST_USER: User = {
   id: 'guest',
@@ -89,9 +95,20 @@ function MyWorkApp() {
   const [hasDriveToken, setHasDriveToken] = useState(false);
   const [isSigningIn, setIsSigningIn] = useState(false);
 
+  const isElectron = Boolean(window.electronAPI?.isElectron);
+  const isWindowsElectron = isElectron && window.electronAPI?.platform === 'win32';
+
   const [tasks, setTasks] = useState<Task[]>([]);
   const [documents, setDocuments] = useState<OfficialDocument[]>([]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const [alwaysOnTop, setAlwaysOnTop] = useState(false);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [dismissedUpdateToast, setDismissedUpdateToast] = useState(false);
+  const [updaterStatus, setUpdaterStatus] = useState<UpdaterStatusPayload>({
+    state: 'idle',
+    currentVersion: '1.0.0',
+  });
 
   const notify = useCallback((message: string, type: 'success' | 'error' | 'info' = 'info') => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
@@ -99,6 +116,37 @@ function MyWorkApp() {
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3600);
+  }, []);
+
+  // Subscribe to Electron window & auto-updater IPC events
+  useEffect(() => {
+    const api = window.electronAPI;
+    if (!api) return;
+
+    void api.window.getAlwaysOnTop().then(setAlwaysOnTop).catch(() => {});
+    void api.updater
+      .getAppVersion()
+      .then((ver) => setUpdaterStatus((prev) => ({ ...prev, currentVersion: ver || prev.currentVersion })))
+      .catch(() => {});
+    void api.updater
+      .getReleasesUrl()
+      .then((url) => setUpdaterStatus((prev) => ({ ...prev, releasesUrl: url })))
+      .catch(() => {});
+
+    const unsubPin = api.window.onAlwaysOnTopChanged((val) => {
+      setAlwaysOnTop(val);
+    });
+    const unsubUpdater = api.updater.onStatus((payload) => {
+      setUpdaterStatus((prev) => ({ ...prev, ...payload }));
+      if (payload.state === 'available' || payload.state === 'downloaded') {
+        setDismissedUpdateToast(false);
+      }
+    });
+
+    return () => {
+      unsubPin();
+      unsubUpdater();
+    };
   }, []);
 
   // Handle Drive token invalidation (401/403)
@@ -158,7 +206,14 @@ function MyWorkApp() {
       return result.accessToken;
     } catch (err) {
       console.error('Lỗi đăng nhập Google:', err);
-      notify('Đăng nhập Google đã bị hủy hoặc bị chặn cửa sổ bật lên.', 'error');
+      if (isElectron) {
+        notify(
+          'Google không cho phép đăng nhập OAuth trực tiếp trong cửa sổ nhúng (lỗi 403 disallowed_useragent). Bạn vẫn dùng đầy đủ cục bộ trên Desktop, hoặc mở bản web trên trình duyệt để đồng bộ Google Drive/Calendar.',
+          'info'
+        );
+      } else {
+        notify('Đăng nhập Google đã bị hủy hoặc bị chặn cửa sổ bật lên.', 'error');
+      }
       return null;
     } finally {
       setIsSigningIn(false);
@@ -256,15 +311,126 @@ function MyWorkApp() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  const handleToggleAlwaysOnTop = async () => {
+    const api = window.electronAPI;
+    if (!api) return;
+    try {
+      const next = await api.window.toggleAlwaysOnTop();
+      setAlwaysOnTop(next);
+      notify(
+        next
+          ? 'Đã ghim MY WORK nổi trên tất cả cửa sổ Windows.'
+          : 'Đã tắt chế độ ghim nổi cửa sổ.',
+        'info'
+      );
+    } catch {
+      notify('Không thể thay đổi chế độ ghim nổi.', 'error');
+    }
+  };
+
+  const handleCheckUpdates = useCallback(async () => {
+    const api = window.electronAPI;
+    if (!api) return;
+    try {
+      const res = await api.updater.checkForUpdates();
+      setUpdaterStatus((prev) => ({ ...prev, ...res }));
+    } catch {
+      notify('Không thể kiểm tra cập nhật lúc này.', 'error');
+    }
+  }, [notify]);
+
+  const handleDownloadUpdate = useCallback(async () => {
+    const api = window.electronAPI;
+    if (!api) return;
+    try {
+      await api.updater.downloadUpdate();
+    } catch {
+      notify('Không thể tải bản cập nhật.', 'error');
+    }
+  }, [notify]);
+
+  const handleInstallUpdate = useCallback(async () => {
+    const api = window.electronAPI;
+    if (!api) return;
+    try {
+      await api.updater.quitAndInstall();
+    } catch {
+      notify('Không thể khởi động lại để cài đặt bản cập nhật.', 'error');
+    }
+  }, [notify]);
+
+  const handleOpenUpdateModal = () => {
+    setShowUpdateModal(true);
+    setDismissedUpdateToast(true);
+    if (isElectron && updaterStatus.state === 'idle') {
+      void handleCheckUpdates();
+    }
+  };
+
+  const hasPendingUpdate =
+    updaterStatus.state === 'available' || updaterStatus.state === 'downloaded';
+
   return (
-    <div className="min-h-screen flex flex-col bg-[#F4F6F9] text-slate-900">
+    <div
+      className={`min-h-screen flex flex-col bg-[#F4F6F9] text-slate-900 ${
+        isWindowsElectron ? 'windows-electron' : ''
+      }`}
+    >
+      {/* Windows Electron Custom Red Titlebar (matches titleBarOverlay #C1272D, height 40px) */}
+      {isWindowsElectron && (
+        <div className="sticky top-0 z-40 h-10 bg-[#C1272D] text-white flex items-center justify-between px-3 pr-[142px] app-drag-region border-b border-[#A02025]">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="w-5 h-5 rounded bg-white/15 flex items-center justify-center text-[10px] font-extrabold tracking-tight shrink-0">
+              MW
+            </span>
+            <span className="text-xs font-bold tracking-wide truncate">MY WORK · Desktop</span>
+            <span className="hidden sm:inline text-[10px] text-white/75 font-mono px-1.5 py-0.5 rounded bg-black/15 whitespace-nowrap">
+              Ctrl+Shift+M
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleToggleAlwaysOnTop}
+            title={
+              alwaysOnTop
+                ? 'Đang ghim nổi trên màn hình — Nhấn để bỏ ghim'
+                : 'Ghim MY WORK nổi trên tất cả các phần mềm khác'
+            }
+            className={`app-no-drag inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap ${
+              alwaysOnTop
+                ? 'bg-white text-[#C1272D] shadow-sm'
+                : 'bg-white/15 text-white hover:bg-white/25'
+            }`}
+          >
+            {alwaysOnTop ? (
+              <>
+                <Pin className="w-3.5 h-3.5 fill-current" />
+                <span className="hidden sm:inline">Đang ghim nổi</span>
+              </>
+            ) : (
+              <>
+                <PinOff className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Ghim nổi</span>
+              </>
+            )}
+          </button>
+        </div>
+      )}
+
       {/* Sticky Top Navigation Header */}
-      <header className="sticky top-0 z-30 h-16 bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-4">
+      <header
+        className={`sticky ${
+          isWindowsElectron ? 'top-10' : 'top-0'
+        } z-30 h-16 bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-3 ${
+          isWindowsElectron ? 'app-drag-region' : ''
+        }`}
+      >
         {/* Brand */}
         <button
           type="button"
           onClick={() => navigateTo('calendar_vn')}
-          className="flex items-center gap-2.5 whitespace-nowrap shrink-0 text-left group"
+          className="app-no-drag flex items-center gap-2.5 whitespace-nowrap shrink-0 text-left group"
         >
           <span className="w-9 h-9 rounded-xl bg-[#C1272D] text-white flex items-center justify-center font-extrabold text-sm tracking-tight shadow-sm group-hover:bg-[#A02025] transition-colors">
             MW
@@ -275,7 +441,7 @@ function MyWorkApp() {
         </button>
 
         {/* Desktop 4 Module Navigation Tabs */}
-        <nav aria-label="Điều hướng 4 phân hệ" className="hidden lg:flex items-center gap-1">
+        <nav aria-label="Điều hướng 4 phân hệ" className="app-no-drag hidden lg:flex items-center gap-1">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeModule === item.id;
@@ -304,8 +470,44 @@ function MyWorkApp() {
           })}
         </nav>
 
-        {/* Right Account & Drive Status */}
-        <div className="flex items-center gap-2.5 shrink-0">
+        {/* Right Account, Update & Drive Status */}
+        <div className="app-no-drag flex items-center gap-2 shrink-0">
+          {/* Update Button */}
+          <button
+            type="button"
+            onClick={handleOpenUpdateModal}
+            title={
+              hasPendingUpdate
+                ? `Có bản cập nhật mới v${updaterStatus.version || ''}`
+                : `Phiên bản v${updaterStatus.currentVersion} — Kiểm tra cập nhật`
+            }
+            className={`relative inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+              hasPendingUpdate
+                ? 'bg-red-50 border-red-200 text-[#C1272D] hover:bg-red-100'
+                : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+            }`}
+          >
+            {updaterStatus.state === 'checking' ? (
+              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+            ) : hasPendingUpdate ? (
+              <Download className="w-3.5 h-3.5" />
+            ) : (
+              <RefreshCw className="w-3.5 h-3.5" />
+            )}
+            <span className="hidden xl:inline">
+              {hasPendingUpdate ? 'Có bản mới' : 'Cập nhật'}
+            </span>
+            <span className="text-[11px] font-mono tabular-nums opacity-80">
+              v{updaterStatus.currentVersion}
+            </span>
+            {hasPendingUpdate && (
+              <span className="absolute -top-1 -right-1 flex h-2.5 w-2.5">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#C1272D] opacity-75" />
+                <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#C1272D]" />
+              </span>
+            )}
+          </button>
+
           {isAuthenticated ? (
             <div className="flex items-center gap-2.5">
               <div
@@ -389,7 +591,9 @@ function MyWorkApp() {
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -8 }}
             transition={{ duration: 0.15 }}
-            className="lg:hidden sticky top-16 z-20 bg-white border-b border-slate-200 px-4 py-3 shadow-sm grid grid-cols-2 gap-2"
+            className={`lg:hidden sticky ${
+              isWindowsElectron ? 'top-[104px]' : 'top-16'
+            } z-20 bg-white border-b border-slate-200 px-4 py-3 shadow-sm grid grid-cols-2 gap-2`}
           >
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
@@ -505,6 +709,75 @@ function MyWorkApp() {
           })}
         </AnimatePresence>
       </div>
+      {/* Floating Update Available Toast (bottom-right) */}
+      <AnimatePresence>
+        {isElectron && hasPendingUpdate && !showUpdateModal && !dismissedUpdateToast && (
+          <motion.div
+            initial={{ opacity: 0, y: 20, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 16, scale: 0.96 }}
+            className="fixed bottom-5 right-5 z-50 w-80 max-w-[calc(100vw-2.5rem)] bg-white border border-red-200 rounded-2xl shadow-xl p-4"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-start gap-2.5">
+                <span className="w-8 h-8 rounded-xl bg-red-50 text-[#C1272D] flex items-center justify-center shrink-0">
+                  <Download className="w-4 h-4" />
+                </span>
+                <div>
+                  <p className="text-xs font-bold text-slate-900">
+                    {updaterStatus.state === 'downloaded'
+                      ? `Bản cập nhật v${updaterStatus.version} đã sẵn sàng`
+                      : `Đã có phiên bản mới v${updaterStatus.version}`}
+                  </p>
+                  <p className="text-[11px] text-slate-600 mt-0.5 leading-snug">
+                    {updaterStatus.state === 'downloaded'
+                      ? 'Khởi động lại MY WORK để hoàn tất cài đặt.'
+                      : 'Nhấn Xem & Cập nhật để tải bản nâng cấp mới nhất.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDismissedUpdateToast(true)}
+                aria-label="Ẩn thông báo cập nhật"
+                className="p-1 rounded-md text-slate-400 hover:text-slate-600 hover:bg-slate-100"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="flex items-center justify-end gap-2 mt-3">
+              <button
+                type="button"
+                onClick={() => setDismissedUpdateToast(true)}
+                className="px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-100"
+              >
+                Để sau
+              </button>
+              <button
+                type="button"
+                onClick={handleOpenUpdateModal}
+                className="px-3 py-1.5 rounded-lg bg-[#C1272D] hover:bg-[#A02025] text-white text-xs font-semibold"
+              >
+                {updaterStatus.state === 'downloaded' ? 'Cài đặt ngay' : 'Xem & Cập nhật'}
+              </button>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Auto-Update Modal */}
+      <AnimatePresence>
+        {showUpdateModal && (
+          <UpdateModal
+            status={updaterStatus}
+            isElectron={isElectron}
+            onClose={() => setShowUpdateModal(false)}
+            onCheck={handleCheckUpdates}
+            onDownload={handleDownloadUpdate}
+            onInstall={handleInstallUpdate}
+          />
+        )}
+      </AnimatePresence>
     </div>
   );
 }
