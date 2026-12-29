@@ -168,7 +168,11 @@ export async function uploadFile(
     handleDriveHttpError(res.status, `tải lên tệp "${file.name}"`);
   }
 
-  return (await res.json()) as DriveUploadResult;
+  const data = (await res.json()) as DriveUploadResult;
+  if (!data.webViewLink && data.id) {
+    data.webViewLink = `https://drive.google.com/file/d/${encodeURIComponent(data.id)}/view`;
+  }
+  return data;
 }
 
 /**

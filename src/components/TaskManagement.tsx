@@ -19,6 +19,7 @@ import {
   Clock,
   Paperclip,
   Download,
+  HardDrive,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -553,20 +554,38 @@ export const TaskManagement: React.FC<TaskManagementProps> = ({
                               ) : (
                                 <>
                                   {visibleAtts.map((att, idx) => {
-                                    const link = att.webViewLink;
-                                    const isDataUrl = link?.startsWith('data:');
-                                    return link ? (
-                                      <a
+                                    const driveUrl = getTaskAttachmentDriveUrl(att);
+                                    const isDataUrl = Boolean(att.webViewLink?.startsWith('data:'));
+                                    if (driveUrl) {
+                                      return (
+                                        <a
+                                          key={`${att.fileId}-${idx}`}
+                                          href={driveUrl}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          onClick={(e) => {
+                                            if (window.electronAPI?.window?.openExternal) {
+                                              e.preventDefault();
+                                              void window.electronAPI.window.openExternal(driveUrl);
+                                            }
+                                          }}
+                                          title={`Xem trên Google Drive: ${att.name}`}
+                                          className="p-1 rounded hover:bg-blue-50 transition-colors"
+                                        >
+                                          <FileIcon name={att.name} mimeType={att.mimeType} iconLink={att.iconLink} />
+                                        </a>
+                                      );
+                                    }
+                                    return isDataUrl ? (
+                                      <button
                                         key={`${att.fileId}-${idx}`}
-                                        href={link}
-                                        target={isDataUrl ? undefined : '_blank'}
-                                        rel={isDataUrl ? undefined : 'noopener noreferrer'}
-                                        download={isDataUrl ? att.name : undefined}
-                                        title={att.name}
+                                        type="button"
+                                        onClick={() => setViewTask(task)}
+                                        title={`${att.name} (Lưu cục bộ — bấm để xem hoặc tải lên Drive)`}
                                         className="p-1 rounded hover:bg-slate-200/70 transition-colors"
                                       >
                                         <FileIcon name={att.name} mimeType={att.mimeType} iconLink={att.iconLink} />
-                                      </a>
+                                      </button>
                                     ) : (
                                       <button
                                         key={`${att.fileId}-${idx}`}
@@ -769,7 +788,18 @@ export const TaskManagement: React.FC<TaskManagementProps> = ({
       {/* View Task Modal */}
       <AnimatePresence>
         {viewTask && (
-          <ViewTaskModal task={viewTask} onClose={() => setViewTask(null)} />
+          <ViewTaskModal
+            task={viewTask}
+            isAuthenticated={isAuthenticated}
+            onRequestDriveAccess={onRequestDriveAccess}
+            onUpdateTask={async (updated) => {
+              const saved = await onSaveTask(updated, false);
+              setViewTask(saved);
+              return saved;
+            }}
+            onNotify={onNotify}
+            onClose={() => setViewTask(null)}
+          />
         )}
       </AnimatePresence>
 
@@ -1261,11 +1291,130 @@ const CreateTaskModal: React.FC<CreateTaskModalProps> = ({
   );
 };
 
+// ==================== ATTACHMENT DRIVE HELPERS ====================
+
+function getTaskAttachmentDriveUrl(att: TaskAttachment): string | null {
+  if (att.webViewLink && /^https?:\/\//i.test(att.webViewLink)) {
+    return att.webViewLink;
+  }
+  if (att.fileId && !att.fileId.startsWith('local_')) {
+    return `https://drive.google.com/file/d/${encodeURIComponent(att.fileId)}/view`;
+  }
+  return null;
+}
+
+function getTaskAttachmentDrivePreviewUrl(att: TaskAttachment): string | null {
+  if (att.fileId && !att.fileId.startsWith('local_')) {
+    return `https://drive.google.com/file/d/${encodeURIComponent(att.fileId)}/preview`;
+  }
+  if (att.webViewLink) {
+    const match = att.webViewLink.match(/\/file\/d\/([A-Za-z0-9_-]+)/);
+    if (match?.[1]) {
+      return `https://drive.google.com/file/d/${encodeURIComponent(match[1])}/preview`;
+    }
+  }
+  return null;
+}
+
+async function dataUrlToFileObject(
+  dataUrl: string,
+  fileName: string,
+  mimeType?: string
+): Promise<File> {
+  const res = await fetch(dataUrl);
+  const blob = await res.blob();
+  return new File([blob], fileName, {
+    type: mimeType || blob.type || 'application/octet-stream',
+  });
+}
+
 // ==================== VIEW TASK MODAL ====================
 
-const ViewTaskModal: React.FC<{ task: Task; onClose: () => void }> = ({ task, onClose }) => {
+interface ViewTaskModalProps {
+  task: Task;
+  isAuthenticated: boolean;
+  onRequestDriveAccess: (interactive: boolean, requiredScope?: string) => Promise<string | null>;
+  onUpdateTask: (task: Task) => Promise<Task>;
+  onNotify: (message: string, type?: 'success' | 'error' | 'info') => void;
+  onClose: () => void;
+}
+
+const ViewTaskModal: React.FC<ViewTaskModalProps> = ({
+  task,
+  isAuthenticated,
+  onRequestDriveAccess,
+  onUpdateTask,
+  onNotify,
+  onClose,
+}) => {
   const safeLink = ensureHttpUrl(task.linkUrl);
   const deadline = getDeadlineInfo(task);
+  const [previewKey, setPreviewKey] = useState<string | null>(null);
+  const [uploadingIdx, setUploadingIdx] = useState<number | null>(null);
+
+  const handleOpenExternalDrive = (e: React.MouseEvent<HTMLAnchorElement>, url: string) => {
+    if (window.electronAPI?.window?.openExternal) {
+      e.preventDefault();
+      void window.electronAPI.window.openExternal(url);
+    }
+  };
+
+  const handleUploadLocalToDrive = async (att: TaskAttachment, idx: number) => {
+    if (!att.webViewLink?.startsWith('data:')) return;
+    setUploadingIdx(idx);
+    try {
+      let token = await onRequestDriveAccess(false);
+      if (!token) token = await onRequestDriveAccess(true);
+      if (!token) {
+        onNotify(
+          isAuthenticated
+            ? 'Cần cấp quyền Google Drive để tải tệp lên và xem trực tiếp.'
+            : 'Vui lòng đăng nhập Google trước khi tải tệp lên Google Drive.',
+          'info'
+        );
+        return;
+      }
+
+      const folderId = await driveService.createFolderIfMissing(token, 'QUẢN LÝ CÔNG VIỆC');
+      const fileObj = await dataUrlToFileObject(att.webViewLink, att.name, att.mimeType);
+      const uploaded = await driveService.uploadFile(token, fileObj, folderId);
+
+      const nextDriveUrl =
+        uploaded.webViewLink ||
+        `https://drive.google.com/file/d/${encodeURIComponent(uploaded.id)}/view`;
+
+      const updatedAttachments = (task.attachments || []).map((item, i) =>
+        i === idx
+          ? {
+              ...item,
+              name: uploaded.name || item.name,
+              fileId: uploaded.id,
+              webViewLink: nextDriveUrl,
+              mimeType: uploaded.mimeType || item.mimeType,
+              iconLink: uploaded.iconLink || item.iconLink,
+            }
+          : item
+      );
+
+      await onUpdateTask({
+        ...task,
+        attachments: updatedAttachments,
+        updatedAt: Date.now(),
+      });
+
+      onNotify(`Đã tải "${att.name}" lên Google Drive thành công!`, 'success');
+      if (window.electronAPI?.window?.openExternal) {
+        void window.electronAPI.window.openExternal(nextDriveUrl);
+      }
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Không thể tải tệp lên Google Drive.',
+        'error'
+      );
+    } finally {
+      setUploadingIdx(null);
+    }
+  };
 
   return (
     <motion.div
@@ -1326,6 +1475,7 @@ const ViewTaskModal: React.FC<{ task: Task; onClose: () => void }> = ({ task, on
                 href={safeLink}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={(e) => handleOpenExternalDrive(e, safeLink)}
                 className="inline-flex items-center gap-1.5 text-blue-700 hover:underline break-all font-medium"
               >
                 <ExternalLink className="w-4 h-4 shrink-0" />
@@ -1351,34 +1501,121 @@ const ViewTaskModal: React.FC<{ task: Task; onClose: () => void }> = ({ task, on
             {!task.attachments || task.attachments.length === 0 ? (
               <p className="text-xs text-slate-400">Không có tệp đính kèm.</p>
             ) : (
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 {task.attachments.map((att, idx) => {
-                  const isDataUrl = att.webViewLink?.startsWith('data:');
+                  const rowKey = `${att.fileId}-${idx}`;
+                  const driveUrl = getTaskAttachmentDriveUrl(att);
+                  const previewUrl = getTaskAttachmentDrivePreviewUrl(att);
+                  const isDataUrl = Boolean(att.webViewLink?.startsWith('data:'));
+                  const isLocalOnly = att.fileId.startsWith('local_') && !driveUrl;
+                  const isPreviewOpen = previewKey === rowKey;
+                  const isUploadingThis = uploadingIdx === idx;
+                  const isImageDataUrl =
+                    isDataUrl && Boolean(att.webViewLink?.startsWith('data:image/'));
+                  const isPdfDataUrl =
+                    isDataUrl && Boolean(att.webViewLink?.startsWith('data:application/pdf'));
+
                   return (
                     <div
-                      key={`${att.fileId}-${idx}`}
-                      className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200"
+                      key={rowKey}
+                      className="rounded-xl bg-slate-50 border border-slate-200 overflow-hidden"
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <FileIcon name={att.name} mimeType={att.mimeType} iconLink={att.iconLink} className="w-5 h-5" />
-                        <div className="min-w-0">
-                          <p className="text-xs font-semibold text-slate-900 truncate">{att.name}</p>
-                          <p className="text-[11px] text-slate-500">
-                            {att.fileId.startsWith('local_') ? 'Lưu cục bộ' : 'Google Drive'}
-                          </p>
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <FileIcon
+                            name={att.name}
+                            mimeType={att.mimeType}
+                            iconLink={att.iconLink}
+                            className="w-5 h-5"
+                          />
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-slate-900 truncate">{att.name}</p>
+                            <p className="text-[11px] text-slate-500">
+                              {isLocalOnly ? 'Lưu cục bộ trên thiết bị' : 'Google Drive'}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {(previewUrl || isImageDataUrl || isPdfDataUrl) && (
+                            <button
+                              type="button"
+                              onClick={() => setPreviewKey(isPreviewOpen ? null : rowKey)}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors ${
+                                isPreviewOpen
+                                  ? 'bg-slate-800 border-slate-800 text-white'
+                                  : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
+                              }`}
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              {isPreviewOpen ? 'Ẩn xem nhanh' : 'Xem nhanh'}
+                            </button>
+                          )}
+
+                          {driveUrl && (
+                            <a
+                              href={driveUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={(e) => handleOpenExternalDrive(e, driveUrl)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold transition-colors"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              Xem trên Drive
+                            </a>
+                          )}
+
+                          {isLocalOnly && isDataUrl && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isUploadingThis}
+                                onClick={() => void handleUploadLocalToDrive(att, idx)}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-xs font-semibold transition-colors"
+                              >
+                                {isUploadingThis ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <HardDrive className="w-3.5 h-3.5" />
+                                )}
+                                {isUploadingThis ? 'Đang tải lên Drive...' : 'Tải lên Drive & Xem'}
+                              </button>
+                              <a
+                                href={att.webViewLink}
+                                download={att.name}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-xs font-semibold text-slate-800"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                Tải file
+                              </a>
+                            </>
+                          )}
                         </div>
                       </div>
-                      {att.webViewLink && (
-                        <a
-                          href={att.webViewLink}
-                          target={isDataUrl ? undefined : '_blank'}
-                          rel={isDataUrl ? undefined : 'noopener noreferrer'}
-                          download={isDataUrl ? att.name : undefined}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-xs font-semibold text-slate-800 shrink-0"
-                        >
-                          {isDataUrl ? <Download className="w-3.5 h-3.5" /> : <ExternalLink className="w-3.5 h-3.5" />}
-                          {isDataUrl ? 'Tải file' : 'Xem trên Drive'}
-                        </a>
+
+                      {isPreviewOpen && (
+                        <div className="border-t border-slate-200 bg-white p-2">
+                          {previewUrl ? (
+                            <iframe
+                              src={previewUrl}
+                              title={`Xem trước ${att.name}`}
+                              className="w-full h-[380px] rounded-lg border border-slate-200 bg-slate-50"
+                              sandbox="allow-scripts allow-same-origin allow-popups"
+                            />
+                          ) : isImageDataUrl && att.webViewLink ? (
+                            <img
+                              src={att.webViewLink}
+                              alt={att.name}
+                              className="max-h-[380px] mx-auto rounded-lg object-contain"
+                            />
+                          ) : isPdfDataUrl && att.webViewLink ? (
+                            <iframe
+                              src={att.webViewLink}
+                              title={`Xem trước ${att.name}`}
+                              className="w-full h-[380px] rounded-lg border border-slate-200 bg-slate-50"
+                            />
+                          ) : null}
+                        </div>
                       )}
                     </div>
                   );
