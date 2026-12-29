@@ -1,0 +1,186 @@
+{
+  "entities": {
+    "Task": {
+      "title": "Task",
+      "description": "Công việc cần theo dõi tiến độ, thời hạn, ghi chú và tệp đính kèm trong phân hệ Task Pro.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "shortDescription": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "linkUrl": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "in_progress", "completed"],
+          "maxLength": 64
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["low", "medium", "high"],
+          "maxLength": 32
+        },
+        "startDate": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "dueDate": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "detailedNotes": {
+          "type": "string",
+          "maxLength": 16000
+        },
+        "attachments": {
+          "type": "array",
+          "description": "Danh sách tệp đính kèm tối đa 10 tệp."
+        },
+        "syncToCalendar": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "updatedAt": {
+          "type": "string",
+          "maxLength": 64
+        }
+      },
+      "required": ["id", "userId", "title", "status", "updatedAt"]
+    },
+    "OfficialDocument": {
+      "title": "OfficialDocument",
+      "description": "Văn bản đi hoặc văn bản đến được số hóa và lưu trữ theo năm.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "documentType": {
+          "type": "string",
+          "enum": ["đi", "đến"],
+          "maxLength": 64
+        },
+        "docNumber": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "source": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "releaseDate": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "year": {
+          "type": "number"
+        },
+        "attachments": {
+          "type": "array",
+          "description": "Danh sách tệp đính kèm tối đa 20 tệp."
+        },
+        "driveFolderId": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "createdAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "updatedAt": {
+          "type": "string",
+          "maxLength": 64
+        }
+      },
+      "required": ["id", "userId", "documentType", "summary", "updatedAt"]
+    },
+    "UserActivity": {
+      "title": "UserActivity",
+      "description": "Nhật ký hoạt động của người dùng trong MY WORK.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "userEmail": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "userName": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "action": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "module": {
+          "type": "string",
+          "enum": ["calendar_vn", "calendar_khmer", "task", "document", "official_document", "system", "auth"],
+          "maxLength": 64
+        },
+        "details": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "createdAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "timestamp": {
+          "type": "number"
+        }
+      },
+      "required": ["id", "userId", "action", "module"]
+    }
+  },
+  "firestore": {
+    "/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/Task" },
+      "description": "Lưu trữ công việc riêng tư của từng người dùng."
+    },
+    "/official_documents/{docId}": {
+      "schema": { "$ref": "#/entities/OfficialDocument" },
+      "description": "Lưu trữ văn bản đi và đến riêng tư của từng người dùng."
+    },
+    "/user_activities/{activityId}": {
+      "schema": { "$ref": "#/entities/UserActivity" },
+      "description": "Lưu trữ nhật ký hoạt động riêng tư của từng người dùng."
+    }
+  }
+}
