@@ -1,0 +1,94 @@
+name: Auto OTA Feature Update
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'src/**'
+      - 'public/**'
+      - 'index.html'
+      - 'package.json'
+      - 'scripts/pack-ota.mjs'
+      - '.github/workflows/auto-ota-update.yml'
+  workflow_dispatch:
+    inputs:
+      changelog:
+        description: 'Release notes / feature description (optional)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish-ota:
+    name: Build & Publish OTA Hot-Update Bundle
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Verify Khmer Chankitek calendar
+        run: npm run verify:khmer
+
+      - name: Type-check TypeScript (Web & Electron)
+        run: npm run typecheck
+
+      - name: Build icons and Vite web bundle
+        env:
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+          VITE_FIREBASE_DATABASE_ID: ${{ secrets.VITE_FIREBASE_DATABASE_ID }}
+        run: |
+          npm run ensure:icon
+          npm run build:web
+
+      - name: Pack OTA zip bundle & generate ota-manifest.json
+        env:
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          OTA_CHANGELOG: ${{ inputs.changelog }}
+        run: node scripts/pack-ota.mjs
+
+      - name: Publish OTA bundle to fixed release tag ota-latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view ota-latest >/dev/null 2>&1; then
+            echo "Updating existing ota-latest release assets..."
+            gh release upload ota-latest \
+              ota-dist/my-work-ota-bundle.zip \
+              ota-dist/ota-manifest.json \
+              --clobber
+            gh release edit ota-latest \
+              --title "MY WORK - Goi cap nhat tinh nang tu dong (OTA)" \
+              --notes-file ota-dist/release-notes.md \
+              --latest=false
+          else
+            echo "Creating new ota-latest release..."
+            gh release create ota-latest \
+              ota-dist/my-work-ota-bundle.zip \
+              ota-dist/ota-manifest.json \
+              --title "MY WORK - Goi cap nhat tinh nang tu dong (OTA)" \
+              --notes-file ota-dist/release-notes.md \
+              --latest=false
+          fi

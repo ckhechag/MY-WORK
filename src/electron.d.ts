@@ -5,12 +5,38 @@ export type UpdaterStatusState =
   | 'not-available'
   | 'downloading'
   | 'downloaded'
+  | 'ota-available'
+  | 'ota-downloading'
+  | 'ota-ready'
+  | 'rolled-back'
   | 'error';
+
+export interface OtaInfo {
+  appVersion: string;
+  buildNumber: number;
+  webVersion: string;
+  source: 'ota' | 'bundled';
+  repoSlug: string;
+  pendingConfirm: boolean;
+  stagedBuildNumber?: number;
+  stagedWebVersion?: string;
+  stagedChangelog?: string;
+  stagedSha256?: string;
+}
 
 export interface UpdaterStatusPayload {
   state: UpdaterStatusState;
+  kind?: 'ota' | 'exe';
   currentVersion: string;
+  currentWebVersion?: string;
+  currentBuildNumber?: number;
+  source?: 'ota' | 'bundled';
   version?: string;
+  webVersion?: string;
+  buildNumber?: number;
+  commitSha?: string;
+  sha256?: string;
+  sizeBytes?: number;
   releaseNotes?: string;
   releaseDate?: string;
   percent?: number;
@@ -19,6 +45,7 @@ export interface UpdaterStatusPayload {
   total?: number;
   message?: string;
   releasesUrl?: string;
+  repoSlug?: string;
 }
 
 export interface ElectronAuthAccount {
@@ -108,8 +135,11 @@ export interface ElectronAPI {
   updater: {
     getAppVersion: () => Promise<string>;
     getReleasesUrl: () => Promise<string>;
+    getOtaInfo: () => Promise<OtaInfo>;
     checkForUpdates: () => Promise<UpdaterStatusPayload>;
     downloadUpdate: () => Promise<void>;
+    applyOtaNow: () => Promise<{ ok: boolean; error?: string; webVersion?: string; buildNumber?: number }>;
+    confirmBootHealthy: () => Promise<{ ok: boolean; source: 'ota' | 'bundled'; webVersion: string; buildNumber: number }>;
     quitAndInstall: () => Promise<void>;
     setAutoDownload: (enabled: boolean) => Promise<boolean>;
     getAutoDownload: () => Promise<boolean>;

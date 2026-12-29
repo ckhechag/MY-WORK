@@ -6,7 +6,6 @@ import {
   CheckSquare,
   FileText,
   LogOut,
-  X,
   CheckCircle2,
   AlertCircle,
   Info,
@@ -47,6 +46,7 @@ import { KhmerCalendar } from './components/KhmerCalendar';
 import { TaskManagement } from './components/TaskManagement';
 import { OfficialDocumentManagement } from './components/OfficialDocumentManagement';
 import { UpdateModal } from './components/UpdateModal';
+import { UpdateToast } from './components/UpdateToast';
 import { GoogleAuthWaitingModal, GooglePrivacyModal } from './components/GoogleAuthModals';
 import { GoogleOAuthSettingsModal } from './components/GoogleOAuthSettingsModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -114,7 +114,7 @@ function MyWorkApp() {
   const [showOAuthSettings, setShowOAuthSettings] = useState(false);
   const desktopSessionActiveRef = useRef(false);
 
-  const isElectron = Boolean(window.electronAPI?.isElectron);
+  const isElectron = Boolean(window.electronAPI?.isElectron || window.electronAPI?.updater);
   const isWindowsElectron = isElectron && window.electronAPI?.platform === 'win32';
 
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -124,6 +124,7 @@ function MyWorkApp() {
   const [alwaysOnTop, setAlwaysOnTop] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [dismissedUpdateToast, setDismissedUpdateToast] = useState(false);
+  const [isApplyingOta, setIsApplyingOta] = useState(false);
   const [updaterStatus, setUpdaterStatus] = useState<UpdaterStatusPayload>({
     state: 'idle',
     currentVersion: '1.0.0',
@@ -165,13 +166,54 @@ function MyWorkApp() {
       .then((url) => setUpdaterStatus((prev) => ({ ...prev, releasesUrl: url })))
       .catch(() => {});
 
+    // Signal healthy React mount immediately to disarm the 8-second Auto-Rollback Guard
+    if (typeof api.updater.confirmBootHealthy === 'function') {
+      void api.updater
+        .confirmBootHealthy()
+        .then((res) => {
+          if (res?.ok) {
+            setUpdaterStatus((prev) => ({
+              ...prev,
+              currentWebVersion: res.webVersion,
+              currentBuildNumber: res.buildNumber,
+              source: res.source,
+            }));
+          }
+        })
+        .catch(() => {});
+    }
+
+    if (typeof api.updater.getOtaInfo === 'function') {
+      void api.updater
+        .getOtaInfo()
+        .then((info) => {
+          setUpdaterStatus((prev) => ({
+            ...prev,
+            currentVersion: info.appVersion || prev.currentVersion,
+            currentWebVersion: info.webVersion,
+            currentBuildNumber: info.buildNumber,
+            source: info.source,
+            repoSlug: info.repoSlug,
+          }));
+        })
+        .catch(() => {});
+    }
+
     const unsubPin = api.window.onAlwaysOnTopChanged((val) => {
       setAlwaysOnTop(val);
     });
     const unsubUpdater = api.updater.onStatus((payload) => {
       setUpdaterStatus((prev) => ({ ...prev, ...payload }));
-      if (payload.state === 'available' || payload.state === 'downloaded') {
+      if (
+        payload.state === 'available' ||
+        payload.state === 'downloaded' ||
+        payload.state === 'ota-available' ||
+        payload.state === 'ota-ready'
+      ) {
         setDismissedUpdateToast(false);
+      }
+      if (payload.state === 'rolled-back' && payload.message) {
+        notify(payload.message, 'info');
       }
     });
 
@@ -179,7 +221,7 @@ function MyWorkApp() {
       unsubPin();
       unsubUpdater();
     };
-  }, []);
+  }, [notify]);
 
   // Handle Drive token invalidation (401/403)
   useEffect(() => {
@@ -551,6 +593,22 @@ function MyWorkApp() {
     }
   }, [notify]);
 
+  const handleApplyOtaNow = useCallback(async () => {
+    const api = window.electronAPI;
+    if (!api?.updater?.applyOtaNow || isApplyingOta) return;
+    setIsApplyingOta(true);
+    try {
+      const res = await api.updater.applyOtaNow();
+      if (!res.ok) {
+        notify(res.error || 'Không thể áp dụng gói tính năng mới OTA.', 'error');
+        setIsApplyingOta(false);
+      }
+    } catch {
+      notify('Không thể áp dụng gói tính năng mới lúc này.', 'error');
+      setIsApplyingOta(false);
+    }
+  }, [isApplyingOta, notify]);
+
   const handleInstallUpdate = useCallback(async () => {
     const api = window.electronAPI;
     if (!api) return;
@@ -570,7 +628,13 @@ function MyWorkApp() {
   };
 
   const hasPendingUpdate =
-    updaterStatus.state === 'available' || updaterStatus.state === 'downloaded';
+    updaterStatus.state === 'available' ||
+    updaterStatus.state === 'downloaded' ||
+    updaterStatus.state === 'ota-available' ||
+    updaterStatus.state === 'ota-ready';
+
+  const hasFeatureUpdate =
+    updaterStatus.state === 'ota-available' || updaterStatus.state === 'ota-ready';
 
   return (
     <div
@@ -697,9 +761,11 @@ function MyWorkApp() {
             type="button"
             onClick={handleOpenUpdateModal}
             title={
-              hasPendingUpdate
+              hasFeatureUpdate
+                ? `Có tính năng mới ${updaterStatus.webVersion || ''}`
+                : hasPendingUpdate
                 ? `Có bản cập nhật mới v${updaterStatus.version || ''}`
-                : `Phiên bản v${updaterStatus.currentVersion} — Kiểm tra cập nhật`
+                : `Phiên bản ${updaterStatus.currentWebVersion || `v${updaterStatus.currentVersion}`} — Kiểm tra cập nhật`
             }
             className={`relative inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
               hasPendingUpdate
@@ -707,7 +773,7 @@ function MyWorkApp() {
                 : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
             }`}
           >
-            {updaterStatus.state === 'checking' ? (
+            {updaterStatus.state === 'checking' || updaterStatus.state === 'ota-downloading' ? (
               <RefreshCw className="w-3.5 h-3.5 animate-spin" />
             ) : hasPendingUpdate ? (
               <Download className="w-3.5 h-3.5" />
@@ -715,7 +781,11 @@ function MyWorkApp() {
               <RefreshCw className="w-3.5 h-3.5" />
             )}
             <span className="hidden xl:inline">
-              {hasPendingUpdate ? 'Có bản mới' : 'Cập nhật'}
+              {hasFeatureUpdate
+                ? 'Có tính năng mới'
+                : hasPendingUpdate
+                ? 'Có bản mới'
+                : 'Cập nhật'}
             </span>
             <span className="text-[11px] font-mono tabular-nums opacity-80">
               v{updaterStatus.currentVersion}
@@ -964,56 +1034,14 @@ function MyWorkApp() {
       {/* Floating Update Available Toast (bottom-right) */}
       <AnimatePresence>
         {isElectron && hasPendingUpdate && !showUpdateModal && !dismissedUpdateToast && (
-          <motion.div
-            initial={{ opacity: 0, y: 20, scale: 0.96 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 16, scale: 0.96 }}
-            className="fixed bottom-5 right-5 z-50 w-80 max-w-[calc(100vw-2.5rem)] bg-white border border-red-200 rounded-2xl shadow-xl p-4"
-          >
-            <div className="flex items-start justify-between gap-2">
-              <div className="flex items-start gap-2.5">
-                <span className="w-8 h-8 rounded-xl bg-red-50 text-[#C1272D] flex items-center justify-center shrink-0">
-                  <Download className="w-4 h-4" />
-                </span>
-                <div>
-                  <p className="text-xs font-bold text-slate-900">
-                    {updaterStatus.state === 'downloaded'
-                      ? `Bản cập nhật v${updaterStatus.version} đã sẵn sàng`
-                      : `Đã có phiên bản mới v${updaterStatus.version}`}
-                  </p>
-                  <p className="text-[11px] text-slate-600 mt-0.5 leading-snug">
-                    {updaterStatus.state === 'downloaded'
-                      ? 'Khởi động lại MY WORK để hoàn tất cài đặt.'
-                      : 'Nhấn Xem & Cập nhật để tải bản nâng cấp mới nhất.'}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setDismissedUpdateToast(true)}
-                aria-label="Ẩn thông báo cập nhật"
-                className="p-1 rounded-md text-slate-400 hover:text-slate-600 hover:bg-slate-100"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-            <div className="flex items-center justify-end gap-2 mt-3">
-              <button
-                type="button"
-                onClick={() => setDismissedUpdateToast(true)}
-                className="px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-100"
-              >
-                Để sau
-              </button>
-              <button
-                type="button"
-                onClick={handleOpenUpdateModal}
-                className="px-3 py-1.5 rounded-lg bg-[#C1272D] hover:bg-[#A02025] text-white text-xs font-semibold"
-              >
-                {updaterStatus.state === 'downloaded' ? 'Cài đặt ngay' : 'Xem & Cập nhật'}
-              </button>
-            </div>
-          </motion.div>
+          <UpdateToast
+            status={updaterStatus}
+            isApplying={isApplyingOta}
+            onDismiss={() => setDismissedUpdateToast(true)}
+            onApplyOta={() => void handleApplyOtaNow()}
+            onOpenModal={handleOpenUpdateModal}
+            onInstallExe={() => void handleInstallUpdate()}
+          />
         )}
       </AnimatePresence>
 
@@ -1023,9 +1051,11 @@ function MyWorkApp() {
           <UpdateModal
             status={updaterStatus}
             isElectron={isElectron}
+            isApplyingOta={isApplyingOta}
             onClose={() => setShowUpdateModal(false)}
             onCheck={handleCheckUpdates}
             onDownload={handleDownloadUpdate}
+            onApplyOta={() => void handleApplyOtaNow()}
             onInstall={handleInstallUpdate}
           />
         )}

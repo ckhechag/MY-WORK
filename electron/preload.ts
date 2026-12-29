@@ -23,8 +23,11 @@ const electronAPI = {
   updater: {
     getAppVersion: (): Promise<string> => ipcRenderer.invoke('updater:get-app-version'),
     getReleasesUrl: (): Promise<string> => ipcRenderer.invoke('updater:get-releases-url'),
+    getOtaInfo: () => ipcRenderer.invoke('updater:get-ota-info'),
     checkForUpdates: () => ipcRenderer.invoke('updater:check'),
     downloadUpdate: (): Promise<void> => ipcRenderer.invoke('updater:download'),
+    applyOtaNow: () => ipcRenderer.invoke('updater:apply-ota-now'),
+    confirmBootHealthy: () => ipcRenderer.invoke('updater:confirm-boot-healthy'),
     quitAndInstall: (): Promise<void> => ipcRenderer.invoke('updater:quit-and-install'),
     setAutoDownload: (enabled: boolean): Promise<boolean> =>
       ipcRenderer.invoke('updater:set-auto-download', enabled),
@@ -36,8 +39,10 @@ const electronAPI = {
     },
   },
   auth: {
-    signIn: (options?: { scopes?: string[]; prompt?: 'select_account' | 'consent' }) =>
-      ipcRenderer.invoke('auth:sign-in', options),
+    signIn: (options?: {
+      scopes?: string[];
+      prompt?: 'select_account' | 'consent' | 'consent select_account';
+    }) => ipcRenderer.invoke('auth:sign-in', options),
     requestAdditionalScopes: (scopes: string[]) =>
       ipcRenderer.invoke('auth:request-additional-scopes', scopes),
     getValidAccessToken: (requiredScope?: string) =>

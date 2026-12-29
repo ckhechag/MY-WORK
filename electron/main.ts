@@ -13,9 +13,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   disposeAutoUpdater,
+  notifyOtaRolledBack,
   setupAutoUpdater,
   triggerCheckForUpdates,
 } from './updater';
+import {
+  getActiveWebEntryPath,
+  startBootHealthGuard,
+} from './otaUpdater';
 import {
   cancelPendingGoogleAuth,
   disposeGoogleAuthTimers,
@@ -280,6 +285,12 @@ function createMainWindow(): void {
   const iconPath = getWindowIconPath();
   const isWindows = process.platform === 'win32';
 
+  const preloadPath = path.join(__dirname, 'preload.cjs');
+  const preloadExists = fs.existsSync(preloadPath);
+  console.log(
+    `[MY WORK] Loading preload bridge -> ${preloadPath} (exists: ${preloadExists}, isPackaged: ${app.isPackaged})`
+  );
+
   mainWindow = new BrowserWindow({
     x: saved.x,
     y: saved.y,
@@ -308,10 +319,10 @@ function createMainWindow(): void {
         }
       : {}),
     webPreferences: {
-      preload: path.join(__dirname, 'preload.cjs'),
+      preload: preloadPath,
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true,
+      sandbox: false,
     },
   });
 
@@ -374,7 +385,16 @@ function createMainWindow(): void {
   if (devServerUrl) {
     void mainWindow.loadURL(devServerUrl);
   } else {
-    void mainWindow.loadFile(path.join(app.getAppPath(), 'dist', 'index.html'));
+    const activeEntry = getActiveWebEntryPath();
+    console.log(
+      `[OTA] Launching UI from ${activeEntry.source}: ${activeEntry.indexPath} (${activeEntry.webVersion}, pendingConfirm=${activeEntry.pendingConfirm})`
+    );
+    if (activeEntry.pendingConfirm) {
+      startBootHealthGuard(mainWindow, (entry, reason) => {
+        notifyOtaRolledBack(entry, reason);
+      });
+    }
+    void mainWindow.loadFile(activeEntry.indexPath);
   }
 }
 

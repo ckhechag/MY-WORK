@@ -14,11 +14,12 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
     "build:web": "vite build",
     "build:electron": "node scripts/build-electron.mjs",
+    "pack:ota": "node scripts/pack-ota.mjs",
     "build": "npm run ensure:icon && npm run build:web && npm run build:electron",
     "dist:win": "npm run verify:khmer && npm run typecheck && npm run build && electron-builder --win --x64 --publish never",
     "dev:electron": "concurrently -k \"npm run dev\" \"wait-on http://127.0.0.1:3000 && npm run build:electron && electron .\"",
     "preview": "vite preview",
-    "clean": "node -e \"const fs=require('node:fs'); for (const p of ['dist','dist-electron','release','server.js']) fs.rmSync(p,{recursive:true,force:true});\"",
+    "clean": "node -e \"const fs=require('node:fs'); for (const p of ['dist','dist-electron','release','ota-dist','server.js']) fs.rmSync(p,{recursive:true,force:true});\"",
     "lint": "tsc --noEmit"
   },
   "build": {
@@ -86,8 +87,10 @@
   "dependencies": {
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
+    "@types/adm-zip": "^0.5.8",
     "@types/file-saver": "^2.0.7",
     "@vitejs/plugin-react": "^6.1.1",
+    "adm-zip": "^0.7.2",
     "date-fns": "^4.4.0",
     "docx": "^9.22.0",
     "dotenv": "^17.2.3",
