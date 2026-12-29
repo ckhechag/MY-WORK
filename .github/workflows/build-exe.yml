@@ -1,20 +1,19 @@
-name: Release MY WORK Windows EXE
+name: Build MY WORK Windows EXE
 
 on:
   push:
+    branches:
+      - main
+      - master
     tags:
       - 'v*'
   workflow_dispatch:
     inputs:
       publish_release:
-        description: 'Dang len GitHub Releases (mac dinh tat de chi tai qua Artifacts)'
+        description: 'Publish installer to GitHub Releases'
         required: false
         default: false
         type: boolean
-      release_note:
-        description: 'Ghi chu phien ban (tuy chon)'
-        required: false
-        type: string
 
 permissions:
   contents: write
@@ -38,14 +37,9 @@ jobs:
         run: |
           if (Test-Path "package-lock.json") {
             Write-Host "Found package-lock.json -> running npm ci"
-            npm ci --no-audit --no-fund
+            npm ci --legacy-peer-deps --no-audit --no-fund
           } else {
             Write-Host "No package-lock.json found -> running npm install"
-            npm install --no-audit --no-fund
-          }
-
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "Standard install encountered peer dependency warning -> retrying safely with --legacy-peer-deps"
             npm install --legacy-peer-deps --no-audit --no-fund
           }
 
@@ -53,17 +47,7 @@ jobs:
             throw "Dependency installation failed with exit code $LASTEXITCODE"
           }
 
-      - name: Ensure Windows icon (build/icon.ico)
-        shell: pwsh
-        run: |
-          if (-not (Test-Path "build/icon.ico") -or ((Get-Item "build/icon.ico").Length -eq 0)) {
-            Write-Host "build/icon.ico missing or empty -> generating via scripts/generate-icon.mjs"
-            npm run generate:icon
-          } else {
-            Write-Host "build/icon.ico is ready ($((Get-Item 'build/icon.ico').Length) bytes)"
-          }
-
-      - name: Verify Khmer Chankitek calendar accuracy
+      - name: Verify Khmer Chankitek calendar
         shell: pwsh
         run: npm run verify:khmer
 
@@ -71,7 +55,7 @@ jobs:
         shell: pwsh
         run: npm run typecheck
 
-      - name: Build Vite web app & Electron main/preload
+      - name: Build icon, web app & Electron bundles
         shell: pwsh
         run: npm run build
 
@@ -80,35 +64,33 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-          REPO_OWNER: ${{ github.repository_owner }}
-          REPO_NAME: ${{ github.event.repository.name }}
         run: |
           $isTag = ("${{ github.event_name }}" -eq "push") -and ("${{ github.ref }}" -like "refs/tags/v*")
           $manualPublish = ("${{ github.event_name }}" -eq "workflow_dispatch") -and ("${{ inputs.publish_release }}" -eq "true")
           if ($isTag -or $manualPublish) {
-            Write-Host "Publishing MY WORK installer to GitHub Releases ($env:REPO_OWNER/$env:REPO_NAME)..."
-            npx electron-builder --win --x64 --publish always -c.publish.provider=github -c.publish.owner="$env:REPO_OWNER" -c.publish.repo="$env:REPO_NAME"
+            Write-Host "Publishing MY WORK installer to GitHub Releases..."
+            npx electron-builder --win --x64 --publish always
           } else {
-            Write-Host "Building MY WORK installer for Artifacts only (--publish never)..."
-            npx electron-builder --win --x64 --publish never -c.publish.provider=github -c.publish.owner="$env:REPO_OWNER" -c.publish.repo="$env:REPO_NAME"
+            Write-Host "Building MY WORK installer artifact only (--publish never)..."
+            npx electron-builder --win --x64 --publish never
           }
 
-      - name: List generated release files
+      - name: List release output files
         shell: pwsh
         run: |
           if (Test-Path "release") {
             Get-ChildItem -Path "release" -File | Select-Object Name, Length
           } else {
-            throw "Release output directory 'release' was not created!"
+            throw "Release directory 'release' was not found!"
           }
 
-      - name: Upload installer artifacts (14 days retention)
+      - name: Upload installer artifacts
         uses: actions/upload-artifact@v4
         with:
           name: my-work-windows-installer
           path: |
             release/*.exe
-            release/*.blockmap
             release/latest.yml
+            release/*.blockmap
           retention-days: 14
           if-no-files-found: error
