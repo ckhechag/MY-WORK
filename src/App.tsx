@@ -195,6 +195,7 @@ function MyWorkApp() {
   }, [user.id]);
 
   const handleGoogleSignIn = async (forceConsent = false): Promise<string | null> => {
+    if (isSigningIn) return null;
     setIsSigningIn(true);
     try {
       const result = await signInWithGoogle(forceConsent);
@@ -205,14 +206,45 @@ function MyWorkApp() {
       notify(`Đã đăng nhập thành công: ${result.user.name}`, 'success');
       return result.accessToken;
     } catch (err) {
-      console.error('Lỗi đăng nhập Google:', err);
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        notify('Bạn đã đóng cửa sổ đăng nhập Google trước khi hoàn tất.', 'info');
+        return null;
+      }
+
+      if (code === 'auth/popup-blocked') {
+        notify(
+          'Trình duyệt đã chặn cửa sổ bật lên đăng nhập Google. Vui lòng cho phép pop-up cho trang này rồi thử lại.',
+          'error'
+        );
+        return null;
+      }
+
+      if (code === 'auth/unauthorized-domain') {
+        notify(
+          'Tên miền hiện tại chưa được cấp phép trong Firebase Authentication (Authorized domains).',
+          'error'
+        );
+        return null;
+      }
+
+      if (code === 'auth/network-request-failed') {
+        notify('Không thể kết nối máy chủ Google. Vui lòng kiểm tra kết nối mạng.', 'error');
+        return null;
+      }
+
       if (isElectron) {
         notify(
           'Google không cho phép đăng nhập OAuth trực tiếp trong cửa sổ nhúng (lỗi 403 disallowed_useragent). Bạn vẫn dùng đầy đủ cục bộ trên Desktop, hoặc mở bản web trên trình duyệt để đồng bộ Google Drive/Calendar.',
           'info'
         );
       } else {
-        notify('Đăng nhập Google đã bị hủy hoặc bị chặn cửa sổ bật lên.', 'error');
+        console.error('Lỗi đăng nhập Google:', err);
+        notify('Không thể đăng nhập Google lúc này. Vui lòng thử lại sau.', 'error');
       }
       return null;
     } finally {
