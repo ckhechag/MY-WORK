@@ -669,21 +669,23 @@ function MyWorkApp() {
 
           {isAuthenticated ? (
             <div className="flex items-center gap-2.5">
-              <div
-                className={`hidden sm:inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-lg border ${
+              <button
+                type="button"
+                onClick={() => setShowPrivacyModal(true)}
+                className={`hidden sm:inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-lg border transition-colors cursor-pointer ${
                   hasDriveToken
-                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                    : 'bg-amber-50 border-amber-200 text-amber-800'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
+                    : 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
                 }`}
                 title={
                   hasDriveToken
-                    ? 'Đã kết nối Google Drive & Google Lịch'
-                    : 'Nhấn kết nối Drive trong phân hệ Công việc/Văn bản để tải tệp'
+                    ? 'Đã kết nối Google Drive — Nhấn để quản lý quyền'
+                    : 'Nhấn để cấp quyền Google Drive (drive.file)'
                 }
               >
                 <HardDrive className="w-3.5 h-3.5" />
                 <span className="whitespace-nowrap">{hasDriveToken ? 'Drive đã kết nối' : 'Drive chưa cấp quyền'}</span>
-              </div>
+              </button>
 
               <button
                 type="button"

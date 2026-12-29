@@ -28,10 +28,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 20
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Install dependencies
         shell: pwsh
@@ -42,6 +42,15 @@ jobs:
           } else {
             Write-Host "No package-lock.json found -> running npm install"
             npm install --no-audit --no-fund
+          }
+
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Standard install encountered peer dependency warning -> retrying safely with --legacy-peer-deps"
+            npm install --legacy-peer-deps --no-audit --no-fund
+          }
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Dependency installation failed with exit code $LASTEXITCODE"
           }
 
       - name: Ensure Windows icon (build/icon.ico)
@@ -55,15 +64,15 @@ jobs:
           }
 
       - name: Verify Khmer Chankitek calendar accuracy
+        shell: pwsh
         run: npm run verify:khmer
 
       - name: Type-check TypeScript (Web & Electron)
         shell: pwsh
-        run: |
-          npx tsc --noEmit
-          npx tsc -p tsconfig.electron.json --noEmit
+        run: npm run typecheck
 
       - name: Build Vite web app & Electron main/preload
+        shell: pwsh
         run: npm run build
 
       - name: Build Windows installer (.exe)
